@@ -141,6 +141,29 @@ document's chunks carry a `Language: <language>` identity line and a `language` 
 (parser-inferred from the file extension), so indexes shaped by v1 to v4 report
 `index_signature_mismatch` and must be rebuilt.
 
+## Local HTTP document publication
+
+For local JSONL, one corpus lease covers document replacement or deletion, state
+bookkeeping and any receipt update. The receipt describes compatibility and the last
+build pipeline. It cannot certify a particular document revision. Deletion leaves
+the receipt unchanged.
+
+Before mutation the service pins the previous JSONL, state and receipt in
+`.slimx-publication/` beside the index using hard links where possible and copies
+otherwise. The atomic `.slimx-publication.json` marker records the instance, paths and
+which files existed. Removing it commits the operation. A lost response can follow
+a successful commit. Inspect the document or repeat the same request to reconcile.
+
+After an interruption the next service corpus access, including `/ready`, restores the
+previous files before use. If restoration fails, access returns 503 with
+`index_publication_incomplete`. Preserve both recovery artifacts, restore the original
+mounts, paths, permissions and free space, then retry `/ready`. Config inspection and
+standalone loaders cannot perform recovery. Drain writers and complete recovery
+before downgrading or switching tools. Older versions ignore the marker.
+
+A local query crossing a generation or embedding change returns retryable 409
+`index_generation_changed_retry`. Repeat it against the current configuration.
+
 ## Reset behavior
 
 `POST /api/admin/embedding` can verify corpus reset for the local JSONL and FAISS backends.

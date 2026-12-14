@@ -613,7 +613,7 @@ def _recover_stale_instance_lock(lock_path: Path) -> bool:
         os.close(descriptor)
 
 
-def _acquire_instance_lock(path: Path) -> tuple[Path, str, int]:
+def _acquire_instance_lock(path: Path, *, sync_owner: bool) -> tuple[Path, str, int]:
     path.parent.mkdir(parents=True, exist_ok=True)
     lock_path = _instance_lock_path(path)
     token = secrets.token_hex(16)
@@ -636,7 +636,10 @@ def _acquire_instance_lock(path: Path) -> tuple[Path, str, int]:
                 "advisory_lock": fcntl is not None,
             }
             os.write(descriptor, (json.dumps(owner, sort_keys=True) + "\n").encode("utf-8"))
-            os.fsync(descriptor)
+            # A POSIX query only needs live exclusion. The kernel releases flock on
+            # process exit, and the temporary owner file is removed on normal release.
+            if sync_owner or fcntl is None:
+                os.fsync(descriptor)
         except Exception:
             _unlock_descriptor(descriptor)
             os.close(descriptor)
@@ -673,10 +676,10 @@ class IndexInstanceLease:
 
 
 @contextmanager
-def locked_index_instance(path: Path, *, create: bool) -> Iterator[IndexInstanceLease]:
+def locked_index_instance(path: Path, *, create: bool, sync_owner: bool = True) -> Iterator[IndexInstanceLease]:
     """Hold the cross-process corpus identity lock while reading or mutating its receipt."""
     path = Path(path)
-    lock_path, token, descriptor = _acquire_instance_lock(path)
+    lock_path, token, descriptor = _acquire_instance_lock(path, sync_owner=sync_owner)
     try:
         lease = IndexInstanceLease(path=path, instance_id=_read_index_instance_id(path))
         if create and lease.instance_id is None:
