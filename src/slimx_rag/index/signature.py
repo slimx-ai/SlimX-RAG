@@ -54,8 +54,8 @@ BACKEND_NAMESPACE_VERSION = "backend-namespace-v1"
 # exact-identifier identity, not the prefix). index-shaping-v5 (0.3.0, same release): a source-code
 # document's chunks carry a "Language: <language>" identity line (parser-inferred from the file
 # extension) and a ``language`` metadata key, so a question about "the Python function that ..."
-# matches the code unit lexically as well as densely. Indexes shaped by v1..v4 must be rebuilt.
-INDEX_SHAPING_VERSION = "index-shaping-v5"
+# matches the code unit lexically as well as densely. v6 preserves repeated PDF evidence and bounds embedding inputs.
+INDEX_SHAPING_VERSION = "index-shaping-v6"
 ENGINE_NAME = "slimx-rag"
 INDEX_INSTANCE_ID_FILENAME = "index_instance_id"
 INDEX_BUILD_RECEIPT_FILENAME = "index_build_receipt.json"

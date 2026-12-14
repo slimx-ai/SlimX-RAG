@@ -9,6 +9,7 @@ unique content is never dropped based on position. OCR is intentionally not used
 from __future__ import annotations
 
 import math
+import re
 from importlib.metadata import PackageNotFoundError, version
 from io import BytesIO
 
@@ -25,7 +26,7 @@ except ImportError:  # pragma: no cover - exercised only without the extra insta
     PdfReader = None  # type: ignore[assignment, misc]
 
 PARSER_NAME = "native-pdf"
-PARSER_VERSION = "1"
+PARSER_VERSION = "2"
 
 _HEADER_FOOTER_MAX_LEN = 80  # only short lines are candidate headers/footers
 _HEADER_FOOTER_MIN_PAGES = 3  # don't bother de-noising tiny documents
@@ -70,21 +71,31 @@ def _detect_repeated_edges(page_texts: list[str]) -> set[str]:
     """Lines that recur as a page edge on most pages — treated as headers/footers."""
     if len(page_texts) < _HEADER_FOOTER_MIN_PAGES:
         return set()
+    # Repetition alone is weak evidence: tables, conditions and units also repeat.
+    # Trust explicit page furniture and running mastheads on otherwise empty pages.
     counts: dict[str, int] = {}
+    banners: set[str] = set()
     for text in page_texts:
         top, bottom = _edge_lines(text)
         for line in {top, bottom}:
             if line and len(line) <= _HEADER_FOOTER_MAX_LEN:
                 counts[line] = counts.get(line, 0) + 1
+        if top and top.isupper() and bottom and bottom.casefold() == "confidential":
+            if [x.strip() for x in text.splitlines() if x.strip()] == [top, bottom]:
+                banners.add(top)
     threshold = max(_HEADER_FOOTER_MIN_PAGES, math.ceil(0.6 * len(page_texts)))
-    return {line for line, c in counts.items() if c >= threshold}
+    return {
+        line
+        for line, count in counts.items()
+        if count >= threshold and (line in banners or re.fullmatch(r"confidential|page \d+(?: of \d+)?", line, re.I))
+    }
 
 
 def _strip_edges(text: str, repeated: set[str]) -> str:
-    if not repeated:
-        return text
-    kept = [ln for ln in text.splitlines() if ln.strip() not in repeated]
-    return "\n".join(kept)
+    lines = text.strip().splitlines()
+    return "\n".join(
+        line for i, line in enumerate(lines) if i not in (0, len(lines) - 1) or line.strip() not in repeated
+    )
 
 
 class PdfParser:

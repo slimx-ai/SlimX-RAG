@@ -164,45 +164,38 @@ def _child_section(parent: _Parent, els: list[ParsedElement]) -> str | None:
     return parent.section
 
 
-def _overlap_tail_words(words: list[str], counter: TokenCounter, overlap_tokens: int) -> int:
-    """How many trailing words approximate ``overlap_tokens`` tokens."""
-    if overlap_tokens <= 0:
-        return 0
-    for back in range(1, len(words) + 1):
-        if counter.count(" ".join(words[len(words) - back :])) >= overlap_tokens:
-            return back
-    return len(words)
+def _fit(text: str, counter: TokenCounter, limit: int) -> int:
+    """Find a bounded prefix without assuming a character is one token."""
+    low, high = 0, min(len(text), limit * 8)
+    while low < high:
+        mid = (low + high + 1) // 2
+        if counter.count(text[:mid]) <= limit:
+            low = mid
+        else:
+            high = mid - 1
+    return low
 
 
 def _split_text_by_tokens(text: str, counter: TokenCounter, max_tokens: int, overlap_tokens: int) -> list[str]:
-    """Greedily split text into <= max_tokens pieces, with a small word overlap.
-
-    Used only for an oversized, indivisible element. Each piece is measured so it never
-    exceeds the cap (no silent truncation); a single token longer than the cap is emitted
-    whole (degenerate input).
-    """
-    words = text.split()
-    if not words:
-        return []
-    pieces: list[str] = []
-    i = 0
-    n = len(words)
-    while i < n:
-        cur = ""
-        j = i
-        while j < n:
-            trial = f"{cur} {words[j]}".strip() if cur else words[j]
-            if cur and counter.count(trial) > max_tokens:
-                break
-            cur = trial
-            j += 1
-            if counter.count(cur) >= max_tokens:
-                break
-        pieces.append(cur)
-        if j >= n:
+    """Keep contiguous excerpts, including whitespace within code and tables."""
+    pieces = []
+    start = 0
+    while start < len(text):
+        end = start + _fit(text[start : start + max_tokens * 8], counter, max_tokens)
+        if end == start:
+            raise ValueError("Token budget cannot hold a single character")
+        if end < len(text):
+            boundary = max(text.rfind(c, start, end) for c in (" ", "\n", "\t"))
+            if boundary > (start + end) // 2:
+                end = boundary
+        piece = text[start:end]
+        pieces.append(piece)
+        if end == len(text):
             break
-        back = _overlap_tail_words(words[i:j], counter, overlap_tokens)
-        i = max(i + 1, j - back)
+        # Always make progress, including when overlap exceeds the remaining budget.
+        overlap = min(overlap_tokens, max_tokens // 3)
+        back = _fit(piece[::-1], counter, overlap) if overlap else 0
+        start = end - min(back, len(piece) // 2)
     return pieces
 
 
@@ -246,7 +239,7 @@ def _chunk_parent(
     def prefix_for(section: str | None) -> str:
         if not use_prefix:
             return ""
-        return _identity_prefix(
+        prefix = _identity_prefix(
             source_title=doc.title,
             page_number=parent.page_number,
             entry=parent.title,
@@ -255,6 +248,16 @@ def _chunk_parent(
             own_title=doc.own_title,
             language=_document_language(doc),
         )
+
+        # Long headings are retained as source metadata. Reserve most of the
+        # model window for the actual passage.
+        limit = hard_cap // 3
+        if counter.count(prefix) > limit:
+            lines = prefix.splitlines()
+            per_line = max(1, limit // len(lines))
+            prefix = "\n".join(line[: _fit(line, counter, per_line)] for line in lines)
+            return prefix[: _fit(prefix, counter, limit)].rstrip()
+        return prefix
 
     # Budget so prefix + content never exceeds the hard cap. The whole-parent check uses
     # the parent-section prefix; splitting reserves the LONGEST candidate prefix (a child
@@ -265,8 +268,8 @@ def _chunk_parent(
         if el.element_type == ElementType.FIELD and el.metadata.get("label"):
             candidate_sections.add(str(el.metadata["label"]))
     max_prefix_tokens = max(counter.count(prefix_for(s)) for s in candidate_sections) if use_prefix else 0
-    whole_parent_budget = max(8, hard_cap - base_prefix_tokens)
-    content_budget = max(8, hard_cap - max_prefix_tokens)
+    whole_parent_budget = max(8, hard_cap - base_prefix_tokens - 2)
+    content_budget = max(8, hard_cap - max_prefix_tokens - 2)
     effective_target = min(settings.target_tokens, content_budget)
 
     chunks: list[RetrievalChunk] = []
@@ -282,6 +285,11 @@ def _chunk_parent(
         prefix = prefix_for(section)
         body = display_text if embedding_body is None else embedding_body.strip()
         embedding_text = f"{prefix}\n\n{body}" if prefix else body
+        if counter.count(embedding_text) > hard_cap:
+            # Separators or tokenizer boundary effects can invalidate additive estimates.
+            embedding_text = body
+            if counter.count(body) > hard_cap:
+                raise ValueError("Passage exceeds embedding budget")
         chunk_id = make_chunk_id(
             parent_id=parent.parent_id,
             content_hash_value=content_hash(embedding_text),

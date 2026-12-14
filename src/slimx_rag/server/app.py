@@ -417,6 +417,8 @@ def _chunks_to_documents(
     lexical/exact matching see the entity), while the clean ``display_text`` and the
     page/section/parent identity ride in metadata for citations and inspection.
     """
+    if not chunks:
+        raise HTTPException(status_code=422, detail={"code": "no_extractable_text", "retryable": False})
     docs: list[Document] = []
     for ch in chunks:
         docs.append(
@@ -1528,6 +1530,18 @@ def reset_index_endpoint(
     )
 
 
+def _require_matching_build(receipt: IndexBuildReceipt | None, signature: IndexSignature, populated: bool) -> None:
+    if receipt is None:
+        if populated:
+            raise HTTPException(status_code=409, detail="index_build_receipt_missing_reindex_required")
+        return
+    if (
+        receipt.index_signature.index_instance_id != signature.index_instance_id
+        or receipt.index_signature.compatibility_fingerprint != signature.compatibility_fingerprint
+    ):
+        raise HTTPException(status_code=409, detail="index_signature_mismatch_reindex_required")
+
+
 def _hybrid_retrieve_response(payload: QuestionRequest, embed_settings: EmbedSettings) -> dict[str, Any]:
     """Run multi-stage hybrid retrieval and shape the rich, inspectable response."""
     started = time.perf_counter()
@@ -1561,10 +1575,12 @@ def _hybrid_retrieve_response(payload: QuestionRequest, embed_settings: EmbedSet
     record_cache: dict[str, ChunkRecord | None] = {}
     top_k = payload.top_k or index_settings.top_k
     settings = _retrieval_settings()
-    if top_k > settings.final_parents:
-        # The caller's top_k is the budget; the configured parent cap is only a floor. Otherwise
-        # a request for eight passages silently received at most six distinct parents.
-        settings = dataclasses.replace(settings, final_parents=top_k)
+    settings = dataclasses.replace(
+        settings,
+        final_parents=top_k,
+        dense_candidates=max(top_k, settings.dense_candidates),
+        lexical_candidates=max(top_k, settings.lexical_candidates),
+    )
 
     with _locked_corpus(query=True) as lease:
         if (
@@ -1583,7 +1599,24 @@ def _hybrid_retrieve_response(payload: QuestionRequest, embed_settings: EmbedSet
         # Eviction cannot revoke a backend reference held across embedding. Acquire
         # only here, so both BM25 and dense search see the same committed corpus.
         backend = _current_backend()
-        lexical = _current_lexical(backend)
+        # A caller may skip /ready. Do not query an old build during cutover.
+        if len(backend) or backend.state.docs:
+            if backend.dim and len(qvec) != backend.dim:
+                raise HTTPException(status_code=503, detail={"code": "embedding_dim_mismatch"})
+            active = _index_signature_contract(
+                index_settings=index_settings,
+                embed_settings=embed_settings,
+                embedding_dimension=len(qvec),
+                index_instance_id=lease.instance_id,
+                structured_token_counter=embedder.token_counter(),
+                index_schema_version=backend.state.version,
+            )
+            _require_matching_build(load_index_build_receipt(_index_build_receipt_path()), active, True)
+        lexical = _current_lexical(backend) if settings.enable_lexical else None
+        scoped = bool(scope_ws or scope_docs)
+        eligible = (
+            {cid for cid, _, md in backend.iter_chunks() if in_scope(md)} if scoped and lexical is not None else set()
+        )
 
         def dense_search(_q: str, k: int) -> list[tuple[str, float]]:
             if scope_ws or scope_docs:
@@ -1606,18 +1639,18 @@ def _hybrid_retrieve_response(payload: QuestionRequest, embed_settings: EmbedSet
             record_cache[cid] = rec
             return rec
 
-        scoped = bool(scope_ws or scope_docs)
         retriever = HybridRetriever(
             dense_search=dense_search,
             get_record=get_record,
             lexical=lexical,
             # Spend the lexical budget on in-scope chunks only (and report in-scope counts).
-            lexical_filter=(lambda cid: get_record(cid) is not None) if scoped else None,
+            lexical_filter=eligible.__contains__ if scoped else None,
         )
         results, trace = retriever.retrieve(question, settings=settings)
 
-    if top_k:
-        results = results[:top_k]
+    results = results[:top_k]
+    trace["final_count"] = len(results)
+    trace["final_parents"] = len({r.parent_id for r in results})
     elapsed_ms = int((time.perf_counter() - started) * 1000)
 
     chunks_out: list[dict[str, Any]] = []
@@ -2013,13 +2046,7 @@ def _publish_document(
             file_chunk_settings=structured_chunk_settings,
             index_schema_version=idx.state.version,
         )
-        if previous_receipt is None and (len(idx) > 0 or bool(idx.state.docs)):
-            raise HTTPException(status_code=409, detail="index_build_receipt_missing_reindex_required")
-        if previous_receipt is not None and (
-            previous_receipt.index_signature.index_instance_id != lease.instance_id
-            or previous_receipt.index_signature.compatibility_fingerprint != signature.compatibility_fingerprint
-        ):
-            raise HTTPException(status_code=409, detail="index_signature_mismatch_reindex_required")
+        _require_matching_build(previous_receipt, signature, bool(len(idx) or idx.state.docs))
 
         parser_pipeline: dict[str, object] = {"name": parsed.parser_name, "version": parsed.parser_version}
         if ingest_mode == "file":

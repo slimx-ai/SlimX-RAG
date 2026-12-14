@@ -21,6 +21,7 @@ import time
 from abc import ABC, abstractmethod
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
+from functools import cached_property
 
 from langchain_core.documents import Document
 
@@ -107,13 +108,15 @@ class EmbeddingTokenCounter:
         *,
         max_tokens: int = 256,
         identity: str = "embedding-tokenizer:unknown",
+        document_prefix: str = "",
     ) -> None:
         self._tok = tokenizer
+        self._document_prefix = document_prefix
         self.max_tokens = max_tokens
         self.identity = identity
 
     def count(self, text: str) -> int:
-        text = text or ""
+        text = self._document_prefix + (text or "")
         encode = getattr(self._tok, "encode", None)
         if callable(encode):
             # verbose=False: measuring a whole parent before splitting legitimately exceeds the
@@ -314,6 +317,11 @@ class HuggingFaceEmbedder(Embedder):
         return self._encode([prepared])[0]
 
     def token_counter(self) -> TokenCounter:
+        return self._counter
+
+    @cached_property
+    def _counter(self) -> TokenCounter:
+        # The model cache owns tokenizer lifetime. Hash its vocabulary once per load.
         tok = getattr(self._model, "tokenizer", None)
         if tok is not None:
             model_revision = _resolved_hf_model_revision(self._model, self._revision)
@@ -327,9 +335,15 @@ class HuggingFaceEmbedder(Embedder):
             if tokenizer_revision is None and vocab_fingerprint is None:
                 raise RuntimeError("Could not resolve Hugging Face tokenizer revision or vocabulary identity")
             tokenizer_type = f"{type(tok).__module__}.{type(tok).__qualname__}"
+            prompts = getattr(self._model, "prompts", {}) or {}
+            default = prompts.get(getattr(self._model, "default_prompt_name", None), "")
+            prefix = default + self._document_prefix
+            if callable(getattr(self._model, "encode_document", None)):
+                prefix = next((prompts[k] for k in ("document", "passage", "corpus") if k in prompts), default)
             return EmbeddingTokenCounter(
                 tok,
                 max_tokens=self.max_seq_length or 256,
+                document_prefix=prefix,
                 identity=(
                     f"hf:{self._model_id}@model:{model_revision}:tokenizer:{tokenizer_type}"
                     f"@{tokenizer_revision or 'vocab-bound'}:"
