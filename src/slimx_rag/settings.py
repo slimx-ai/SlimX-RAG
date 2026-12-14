@@ -82,8 +82,8 @@ class RetrievalSettings:
     grouping is mandatory; reranking is off by default (enable only on a measured gain).
     """
 
-    dense_candidates: int = 30
-    lexical_candidates: int = 30
+    dense_candidates: int = 8
+    lexical_candidates: int = 8
     final_parents: int = 6
     max_children_per_parent: int = 2
     rrf_k: int = 60

@@ -142,7 +142,7 @@ def test_lexical_budget_is_spent_inside_the_scope(client: TestClient) -> None:
     assert body["trace"]["lexical_candidates"] == 1  # in-scope only; previously 30 from the other tenant
     assert body["chunks"][0]["metadata"]["lexical_rank"] == 0
     unscoped = _retrieve(client, "vault code")
-    assert unscoped["trace"]["lexical_candidates"] == 30
+    assert unscoped["trace"]["lexical_candidates"] == RetrievalSettings().lexical_candidates
 
 
 def test_bm25_allow_filters_before_the_cut() -> None:

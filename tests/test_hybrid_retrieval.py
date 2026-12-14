@@ -126,3 +126,20 @@ def test_bm25_finds_exact_identifier() -> None:
 def test_rrf_rewards_agreement() -> None:
     fused = reciprocal_rank_fusion([["a", "b", "c"], ["c", "a", "b"]], k=60)
     assert fused["a"] > fused["b"]
+
+
+def test_filtered_bm25_matches_building_only_the_allowed_passages() -> None:
+    docs = [("a", "alpha"), ("b", "beta beta")]
+    scoped = Bm25Index().build(docs)
+    mixed = Bm25Index().build([*docs, ("excluded", "alpha " * 100)])
+    assert mixed.search("alpha beta", top_k=2, allow=lambda cid: cid != "excluded") == scoped.search(
+        "alpha beta", top_k=2
+    )
+
+
+def test_multilingual_identifiers_and_dates() -> None:
+    from slimx_rag.retrieval.tokenize import lexical_tokens, query_identifiers, query_intent
+
+    assert lexical_tokens("تاريخ geïndexeerd K2.6 MAX_KG") == ["تاريخ", "geïndexeerd", "k2.6", "max_kg"]
+    assert query_identifiers("2026 K2.6 2026-03-19") == {"k2.6", "2026-03-19"}
+    assert query_intent("متى صدر؟") == query_intent("Wanneer verscheen het?") == "temporal"

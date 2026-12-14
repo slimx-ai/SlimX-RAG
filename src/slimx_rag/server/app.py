@@ -1563,10 +1563,12 @@ def _hybrid_retrieve_response(payload: QuestionRequest, embed_settings: EmbedSet
     record_cache: dict[str, ChunkRecord | None] = {}
     top_k = payload.top_k or index_settings.top_k
     settings = _retrieval_settings()
-    if top_k > settings.final_parents:
-        # The caller's top_k is the budget; the configured parent cap is only a floor. Otherwise
-        # a request for eight passages silently received at most six distinct parents.
-        settings = dataclasses.replace(settings, final_parents=top_k)
+    settings = dataclasses.replace(
+        settings,
+        final_parents=top_k,
+        dense_candidates=max(top_k, settings.dense_candidates),
+        lexical_candidates=max(top_k, settings.lexical_candidates),
+    )
 
     with _locked_corpus(query=True) as lease:
         if (
@@ -1585,12 +1587,14 @@ def _hybrid_retrieve_response(payload: QuestionRequest, embed_settings: EmbedSet
         # Eviction cannot revoke a backend reference held across embedding. Acquire
         # only here, so both BM25 and dense search see the same committed corpus.
         backend = _current_backend()
-        lexical = _current_lexical(backend)
+        lexical = _current_lexical(backend) if settings.enable_lexical else None
+        eligible: set[str] = set()
 
         def dense_search(_q: str, k: int) -> list[tuple[str, float]]:
             if scope_ws or scope_docs:
                 raw = backend.query(qvec, top_k=len(backend) or k)
                 raw = [r for r in raw if in_scope(r.metadata or {})]
+                eligible.update(r.chunk_id for r in raw)
             else:
                 raw = backend.query(qvec, top_k=k)
             return [(r.chunk_id, float(r.score)) for r in raw[:k]]
@@ -1614,12 +1618,13 @@ def _hybrid_retrieve_response(payload: QuestionRequest, embed_settings: EmbedSet
             get_record=get_record,
             lexical=lexical,
             # Spend the lexical budget on in-scope chunks only (and report in-scope counts).
-            lexical_filter=(lambda cid: get_record(cid) is not None) if scoped else None,
+            lexical_filter=eligible.__contains__ if scoped else None,
         )
         results, trace = retriever.retrieve(question, settings=settings)
 
-    if top_k:
-        results = results[:top_k]
+    results = results[:top_k]
+    trace["final_count"] = len(results)
+    trace["final_parents"] = len({r.parent_id for r in results})
     elapsed_ms = int((time.perf_counter() - started) * 1000)
 
     chunks_out: list[dict[str, Any]] = []

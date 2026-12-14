@@ -148,7 +148,11 @@ class HybridRetriever:
         dense_rank = {cid: i for i, (cid, _) in enumerate(dense)}
         dense_score = {cid: s for cid, s in dense}
 
-        lexical_used = bool(settings.enable_lexical and self.lexical is not None and len(self.lexical))
+        lexical_used = bool(
+            settings.enable_lexical
+            and self.lexical is not None
+            and (self.lexical_filter is not None or len(self.lexical))
+        )
         lexical: list[tuple[str, float]] = []
         if lexical_used and self.lexical is not None:
             if self.lexical_filter is not None:
@@ -287,7 +291,7 @@ def _group_by_parent(ordered: list[HybridResult], settings: RetrievalSettings) -
         r.sibling_expanded = True
         selected.append(r)
 
-    selected.sort(key=lambda r: r.fusion_rank if r.fusion_rank is not None else 0)
+    # Keep one representative per parent before filling remaining slots with siblings.
     for i, r in enumerate(selected):
         r.final_rank = i
     return selected

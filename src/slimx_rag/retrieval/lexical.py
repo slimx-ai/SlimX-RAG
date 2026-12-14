@@ -18,9 +18,7 @@ from .tokenize import lexical_tokens
 
 @runtime_checkable
 class LexicalIndex(Protocol):
-    def search(
-        self, query: str, *, top_k: int, allow: Callable[[str], bool] | None = None
-    ) -> list[tuple[str, float]]:
+    def search(self, query: str, *, top_k: int, allow: Callable[[str], bool] | None = None) -> list[tuple[str, float]]:
         """Return ``(chunk_id, score)`` ranked by lexical relevance, best first.
 
         ``allow`` filters candidates BEFORE the top-k cut, so a retrieval scoped to one
@@ -29,8 +27,7 @@ class LexicalIndex(Protocol):
         """
         ...
 
-    def __len__(self) -> int:
-        ...
+    def __len__(self) -> int: ...
 
 
 class Bm25Index:
@@ -65,39 +62,35 @@ class Bm25Index:
     def __len__(self) -> int:
         return self._n
 
-    def _idf(self, term: str) -> float:
-        df = self._df.get(term, 0)
-        return math.log(1.0 + (self._n - df + 0.5) / (df + 0.5))
-
-    def search(
-        self, query: str, *, top_k: int, allow: Callable[[str], bool] | None = None
-    ) -> list[tuple[str, float]]:
-        if self._n == 0:
-            return []
-        terms = [t for t in lexical_tokens(query) if t in self._df]
+    def search(self, query: str, *, top_k: int, allow: Callable[[str], bool] | None = None) -> list[tuple[str, float]]:
+        terms = Counter(t for t in lexical_tokens(query) if t in self._df)
         if not terms:
             return []
-        avgdl = self._avgdl or 1.0
+        # Reuse cached term frequencies, never corpus-wide IDF or length statistics
+        # for scoped reads. Only query terms need scoped document frequencies.
+        indices: range | list[int] = range(self._n)
+        df, avgdl = self._df, self._avgdl
+        if allow is not None:
+            indices = [i for i, cid in enumerate(self._ids) if allow(cid)]
+            if not indices:
+                return []
+            avgdl = sum(self._len[i] for i in indices) / len(indices)
+            df = Counter(t for i in indices for t in terms.keys() & self._tf[i].keys())
+        weights = {
+            t: freq * math.log(1.0 + (len(indices) - df[t] + 0.5) / (df[t] + 0.5))
+            for t, freq in terms.items()
+            if df.get(t)
+        }
         scored: list[tuple[str, float]] = []
-        for i, chunk_id in enumerate(self._ids):
+        for i in indices:
             tf = self._tf[i]
-            dl = self._len[i] or 1
+            norm = self.k1 * (1.0 - self.b + self.b * self._len[i] / (avgdl or 1.0))
             score = 0.0
-            for term in terms:
+            for term, weight in weights.items():
                 f = tf.get(term, 0)
-                if not f:
-                    continue
-                denom = f + self.k1 * (1.0 - self.b + self.b * dl / avgdl)
-                score += self._idf(term) * (f * (self.k1 + 1.0)) / denom
+                if f:
+                    score += weight * (f * (self.k1 + 1.0)) / (f + norm)
             if score > 0.0:
-                scored.append((chunk_id, score))
+                scored.append((self._ids[i], score))
         scored.sort(key=lambda kv: (-kv[1], kv[0]))
-        if allow is None:
-            return scored[:top_k]
-        out: list[tuple[str, float]] = []
-        for chunk_id, score in scored:
-            if allow(chunk_id):
-                out.append((chunk_id, score))
-                if len(out) >= top_k:
-                    break
-        return out
+        return scored[:top_k]
