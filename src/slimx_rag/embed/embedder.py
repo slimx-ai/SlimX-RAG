@@ -21,6 +21,7 @@ import time
 from abc import ABC, abstractmethod
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
+from functools import cached_property
 
 from langchain_core.documents import Document
 
@@ -316,6 +317,11 @@ class HuggingFaceEmbedder(Embedder):
         return self._encode([prepared])[0]
 
     def token_counter(self) -> TokenCounter:
+        return self._counter
+
+    @cached_property
+    def _counter(self) -> TokenCounter:
+        # The model cache owns tokenizer lifetime. Hash its vocabulary once per load.
         tok = getattr(self._model, "tokenizer", None)
         if tok is not None:
             model_revision = _resolved_hf_model_revision(self._model, self._revision)
