@@ -10,13 +10,28 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import shutil
 import stat
 from pathlib import Path
 
 from slimx_rag.utils.commons import _atomic_write_lines, _atomic_write_text
 
-from .signature import INDEX_BUILD_RECEIPT_FILENAME
+from .signature import INDEX_BUILD_RECEIPT_FILENAME, deletion_directory
+
+
+def deletion_record(directory: Path, doc_id: str) -> Path:
+    if re.fullmatch("[0-9a-f]{64}", doc_id) is None:
+        raise ValueError("Invalid deletion identity")
+    return directory / doc_id
+
+
+def is_deleted(directory: Path, doc_id: str) -> bool:
+    try:
+        deletion_record(directory, doc_id).lstat()
+    except FileNotFoundError:
+        return False
+    return True
 
 
 class LocalPublication:
@@ -25,7 +40,7 @@ class LocalPublication:
         self.directory = index.parent / ".slimx-publication"
         self.pending = index.parent / ".slimx-publication.json"
 
-    def prepare(self, instance_id: str | None) -> None:
+    def prepare(self, instance_id: str | None, retiring: str | None = None) -> None:
         self.directory.mkdir(mode=0o700)
         present: dict[str, bool] = {}
         for i, path in enumerate(self.files):
@@ -39,7 +54,9 @@ class LocalPublication:
                 # The state can be on a different volume, or links unavailable.
                 shutil.copyfile(path, backup)
             present[str(path.absolute())] = True
-        _atomic_write_text(self.pending, json.dumps({"instance": instance_id, "present": present}))
+        # Only a previously absent record can be created by this transaction.
+        record = {"instance": instance_id, "present": present, "retiring": retiring}
+        _atomic_write_text(self.pending, json.dumps(record))
 
     def has_pending(self) -> bool:
         # A dangling link or inaccessible marker is not proof of a commit.
@@ -71,6 +88,11 @@ class LocalPublication:
                 path.unlink(missing_ok=True)
             else:
                 _restore(backup, path)
+        retiring = record.get("retiring")
+        if retiring is not None:
+            if not isinstance(retiring, str):
+                raise ValueError("Invalid deletion identity")
+            deletion_record(deletion_directory(self.pending), retiring).unlink(missing_ok=True)
         self.finish()
         return True
 

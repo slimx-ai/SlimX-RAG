@@ -115,8 +115,9 @@ endpoint `POST /api/admin/index/reset`.
 document into the live index (chunk → embed → upsert) so a downstream app can index
 uploaded documents over HTTP instead of rebuilding from a KB dir. Identity is derived
 from `workspace_id/document_id`, so re-posting the same document is idempotent and a
-content change replaces just that document's chunks. (Retrieval is still over one global
-index — `workspace_id`/`document_id` are stored in chunk metadata for future scoping.)
+content change replaces just that live document's chunks. DELETE retires the identity
+even before first ingest. Use a fresh ID for a new upload and preserve the
+[deletion records](docs/index-signature.md) across rebuilds.
 
 Starting with v0.2.7, `/ready`, `/api/config`, and both indexing endpoints expose an
 additive `index_signature`. Its secret-free `compatibility_fingerprint` covers the

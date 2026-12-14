@@ -675,3 +675,81 @@ def test_identifier_that_lives_only_in_an_empty_heading_stays_reachable(client: 
     assert top["metadata"]["exact_match"] is True  # matched through the ancestor heading
     listing = client.get("/api/documents/spec/chunks", params={"workspace_id": "w"}).json()["chunks"]
     assert all("Module MAX_PAYLOAD_KG" not in (c["text"] or "") or "Path:" not in c["text"] for c in listing)
+
+
+@pytest.mark.parametrize("file,replacement", [(False, False), (True, True)])
+def test_delete_retires_inflight_and_future_ingest(client: TestClient, monkeypatch, file, replacement):
+    if replacement:
+        assert _index(client, "w", "a", "Original pelican").status_code == 200
+        assert _index(client, "w", "a", "Updated pelican").status_code == 200
+
+    def send():
+        if file:
+            return client.post(
+                "/api/index/file",
+                data={"workspace_id": "w", "document_id": "a", "filename": "a.txt"},
+                files={"file": ("a.txt", b"Late quokka", "text/plain")},
+            )
+        return _index(client, "w", "a", "Late quokka")
+
+    paused, resume = threading.Event(), threading.Event()
+    publish = server._publish_document
+
+    def pause(**kwargs):
+        paused.set()
+        assert resume.wait(10)
+        return publish(**kwargs)
+
+    with monkeypatch.context() as fault, ThreadPoolExecutor(max_workers=1) as pool:
+        fault.setattr(server, "_publish_document", pause)
+        pending = pool.submit(send)
+        try:
+            assert paused.wait(10)
+            ack = client.delete("/api/documents/a?workspace_id=w").json()
+            assert ack["deleted_chunks"] == int(replacement)
+        finally:
+            resume.set()
+        late = pending.result(timeout=10)
+
+    server._reset_index_cache()
+    for response in (late, send()):
+        assert response.status_code == 409, response.text
+        assert response.json()["detail"] == {"code": "document_deleted", "retryable": False}
+    assert ack["workspace_id"] == "w" and ack["deletion_fenced"] is True
+    assert _texts(client) == []
+    assert _index(client, "other", "a", "Allowed").status_code == 200
+    assert client.post("/api/admin/embedding", json={"model": "changed"}).status_code == 200
+    assert send().json()["detail"]["code"] == "document_deleted"
+    assert _index(client, "w", "new", "Recreated").status_code == 200
+
+
+def test_delete_commit_failure_and_cli_rebuild(client, tmp_path, monkeypatch, caplog):
+    from slimx_rag.cli import main
+    from slimx_rag.index.publication import LocalPublication
+
+    assert _index(client, "w", "a.md", "Pelican").status_code == 200
+    pub = LocalPublication(server._index_path(), server._state_path())
+    unlink = Path.unlink
+
+    def interrupt(path, *args, **kwargs):
+        if path == pub.pending:
+            raise OSError("marker removal interrupted")
+        unlink(path, *args, **kwargs)
+
+    url = "/api/documents/a.md?workspace_id=w"
+    with monkeypatch.context() as fault:
+        fault.setattr(Path, "unlink", interrupt)
+        assert client.delete(url).status_code == 503
+        assert client.get("/ready").status_code == 503
+    assert _retrieve(client, "Pelican", workspace_id="w") == [("w", "a.md")]
+    assert _index(client, "w", "a.md", "Still live").status_code == 200
+    assert client.delete(url).json()["deletion_fenced"] is True
+    kb = tmp_path / "kb"
+    (kb / "w").mkdir(parents=True)
+    file = kb / "w" / "a.md"
+    file.write_text("Old export")
+    args = ["run", "--kb-dir", str(kb), "--out-dir", str(tmp_path / "out"), "--reindex"]
+    assert main(args) == 1 and "document_deleted" in caplog.text
+    file.rename(kb / "w" / "fresh.md")
+    assert main(args) == 0
+    assert _index(client, "w", "a.md", "Retry").json()["detail"]["code"] == "document_deleted"

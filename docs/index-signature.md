@@ -159,7 +159,21 @@ previous files before use. If restoration fails, access returns 503 with
 `index_publication_incomplete`. Preserve both recovery artifacts, restore the original
 mounts, paths, permissions and free space, then retry `/ready`. Config inspection and
 standalone loaders cannot perform recovery. Drain writers and complete recovery
-before downgrading or switching tools. Older versions ignore the marker.
+before switching tools. Older versions ignore the marker.
+
+A successful local JSONL DELETE returns `deletion_fenced: true`, the workspace and
+document IDs and a nonnegative chunk count. Even zero chunks retires the identity.
+An empty file named by the existing path digest in `.slimx-deleted/` participates in
+the same commit. Live replacement remains supported. Both ingest endpoints return
+terminal 409 `document_deleted` for retired IDs. Use a new document ID to recreate.
+
+Keep that directory with the index volume across restarts, resets and CLI rebuilds.
+There is no expiry. Discard it only when permanently retiring the namespace and
+excluding all old clients, requests and retries. The first deletion adds a format
+line to the on-disk instance file without rotating the public generation. Pre-upgrade
+writers reject that format. Drain all old writers before upgrading and never mix
+versions, strip the line or downgrade a fenced volume. Only local JSONL has the
+transactional acknowledgement. Direct backend writers bypass this service contract.
 
 A local query crossing a generation or embedding change returns retryable 409
 `index_generation_changed_retry`. Repeat it against the current configuration.

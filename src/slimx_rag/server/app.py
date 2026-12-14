@@ -39,7 +39,7 @@ from slimx_rag.index import (
     resolve_embedding_dimension,
     write_index_build_receipt,
 )
-from slimx_rag.index.publication import LocalPublication
+from slimx_rag.index.publication import LocalPublication, deletion_record, is_deleted
 from slimx_rag.index.types import SearchResult
 from slimx_rag.retrieval import (
     Bm25Index,
@@ -929,8 +929,13 @@ def _locked_corpus(*, create: bool = False, query: bool = False) -> Iterator[Ind
         yield lease
 
 
+def _check_live(lease: IndexInstanceLease, doc_id: str) -> None:
+    if is_deleted(lease.deletions, doc_id):
+        raise HTTPException(status_code=409, detail={"code": "document_deleted", "retryable": False})
+
+
 @contextmanager
-def _mutation(lease: IndexInstanceLease) -> Iterator[None]:
+def _mutation(lease: IndexInstanceLease, *, retiring: str | None = None) -> Iterator[None]:
     """Caller holds the corpus lock until commit or eviction and recovery."""
     publication = LocalPublication(_index_path(), _state_path()) if _local_index() else None
     if publication and publication.directory.exists():
@@ -938,8 +943,10 @@ def _mutation(lease: IndexInstanceLease) -> Iterator[None]:
         raise _PublicationIncomplete()
     try:
         if publication:
-            publication.prepare(lease.instance_id)
+            publication.prepare(lease.instance_id, retiring)
         yield
+        if retiring is not None:
+            deletion_record(lease.deletions, retiring).touch(mode=0o600, exist_ok=False)
         _mark_index_written()
         if publication:
             publication.finish()
@@ -1708,15 +1715,16 @@ def index_endpoint(payload: IndexRequest, authorization: str | None = Header(def
     _check_token(authorization)
     # Snapshot the corpus generation and every signature-shaping setting before off-lock
     # chunking/embedding. The final write lease rejects work that crossed a reset.
-    with locked_index_instance(_index_instance_id_path(), create=False) as snapshot_lease:
+    kb_relpath = f"{payload.workspace_id}/{payload.document_id}"
+    doc_id = path_id(kb_relpath)
+    with _locked_corpus() as snapshot_lease:
+        _check_live(snapshot_lease, doc_id)
         expected_instance_id = snapshot_lease.instance_id
         embed_settings = _embed_settings()
         index_settings = _index_settings()
         chunk_settings = _chunk_settings()
         structured_chunk_settings = _structured_chunk_settings()
 
-    kb_relpath = f"{payload.workspace_id}/{payload.document_id}"
-    doc_id = path_id(kb_relpath)
     ch = content_hash(payload.text)
     metadata: dict[str, Any] = {
         "doc_id": doc_id,
@@ -1827,7 +1835,10 @@ def index_file_endpoint(
     workspace_id = _validate_identifier("workspace_id", workspace_id)
     document_id = _validate_identifier("document_id", document_id)
     # Snapshot generation/settings before parsing and embedding outside the mutation lock.
-    with locked_index_instance(_index_instance_id_path(), create=False) as snapshot_lease:
+    kb_relpath = f"{workspace_id}/{document_id}"
+    doc_id = path_id(kb_relpath)
+    with _locked_corpus() as snapshot_lease:
+        _check_live(snapshot_lease, doc_id)
         expected_instance_id = snapshot_lease.instance_id
         embed_settings = _embed_settings()
         index_settings = _index_settings()
@@ -1868,8 +1879,6 @@ def index_file_endpoint(
     chunks = chunk_parsed_document(parsed, settings=structured_chunk_settings, token_counter=token_counter)
     timings["chunk_ms"] = int((time.perf_counter() - t1) * 1000)
 
-    kb_relpath = f"{workspace_id}/{document_id}"
-    doc_id = path_id(kb_relpath)
     ch_hash = content_hash("\n\n".join(p.text for p in parsed.pages))
     docs = _chunks_to_documents(
         chunks,
@@ -1955,6 +1964,7 @@ def _publish_document(
     parsed: ParsedDocument,
 ) -> tuple[int, int, bool, IndexSignature, dict[str, Any], IndexBuildReceipt]:
     with _locked_corpus() as lease:
+        _check_live(lease, doc_id)
         if lease.instance_id != expected_instance_id:
             raise HTTPException(
                 status_code=409,
@@ -2111,21 +2121,20 @@ def delete_document_endpoint(
 ) -> dict[str, Any]:
     """Permanently remove one document's chunks from the live index.
 
-    Identity is derived from workspace_id/document_id exactly as ``/api/index`` derives it,
-    so a caller that indexed a document can delete it. Idempotent: deleting an unknown /
-    already-deleted document is a no-op (``deleted_chunks`` 0), not a 404 — mirrors the
-    chunks endpoint. Reads and writes share one hot in-memory backend under ``_index_lock``,
-    so the next ``/api/retrieve`` no longer sees the chunks. State is committed strictly
-    after the backend save, the same crash-safety ordering as ``/api/index``.
+    Retire even an unknown identity so a delayed first insert cannot revive it.
+    Repeated deletion succeeds with zero removed chunks.
     """
     _check_token(authorization)
     workspace_id = _validate_identifier("workspace_id", workspace_id)
     document_id = _validate_identifier("document_id", document_id)
     doc_id = path_id(f"{workspace_id}/{document_id}")
     try:
-        with _locked_corpus() as lease:
+        with _locked_corpus(create=True) as lease:
             idx = _current_backend()
-            with _mutation(lease):
+            retiring = None if is_deleted(lease.deletions, doc_id) else doc_id
+            if retiring:
+                lease.enable_deletions()
+            with _mutation(lease, retiring=retiring):
                 bookkept, swept = idx.delete_doc_detailed(doc_id)
                 if bookkept or swept:
                     idx.save()
@@ -2135,6 +2144,8 @@ def delete_document_endpoint(
         raise _service_failure(exc) from exc
     return {
         "status": "deleted",
+        "workspace_id": workspace_id,
+        "deletion_fenced": _local_index(),
         "document_id": document_id,
         "doc_id": doc_id,
         "deleted_chunks": bookkept + swept,

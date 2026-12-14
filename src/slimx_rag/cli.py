@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import re
 from collections.abc import Iterable, Iterator
 from dataclasses import asdict, fields
 from pathlib import Path
@@ -10,6 +11,7 @@ from typing import Any
 
 from slimx_rag.answer import answer
 from slimx_rag.chunk import chunk_documents
+from slimx_rag.core.hashing import path_id
 from slimx_rag.diff import build_diff, format_diff_text
 from slimx_rag.embed import EmbeddedChunk, embed_chunks, make_embedder
 from slimx_rag.eval import load_eval_cases, run_eval, write_eval_report
@@ -23,6 +25,7 @@ from slimx_rag.index import (
     resolve_embedding_dimension,
     write_index_build_receipt,
 )
+from slimx_rag.index.publication import is_deleted
 from slimx_rag.ingest.loader import fetch_documents
 from slimx_rag.manifest import write_manifest
 from slimx_rag.report import build_report, format_report_markdown
@@ -96,7 +99,18 @@ def _backend_uses_local_index_file(index_settings: IndexSettings) -> bool:
 # =============================================================================
 
 
-def _scan_chunks_for_state(in_path: Path) -> dict[str, tuple[str, list[str]]]:
+def _check_deletion(metadata: dict[str, Any], deletions: Path) -> None:
+    for key in ("doc_id", "parent_doc_id"):
+        identity = str(metadata.get(key) or "")
+        if re.fullmatch("[0-9a-f]{64}", identity) and is_deleted(deletions, identity):
+            raise RuntimeError("document_deleted")
+    if "workspace_id" in metadata and "document_id" in metadata:
+        identity = path_id(f"{metadata['workspace_id']}/{metadata['document_id']}")
+        if is_deleted(deletions, identity):
+            raise RuntimeError("document_deleted")
+
+
+def _scan_chunks_for_state(in_path: Path, deletions: Path | None = None) -> dict[str, tuple[str, list[str]]]:
     """
     Build a doc-level "state view" used for incremental indexing.
 
@@ -118,6 +132,8 @@ def _scan_chunks_for_state(in_path: Path) -> dict[str, tuple[str, list[str]]]:
 
     for d in _read_jsonl_docs(in_path):
         md = d.metadata or {}
+        if deletions is not None:
+            _check_deletion(md, deletions)
         doc_id = str(md.get("doc_id") or md.get("parent_doc_id") or "")
         content_hash = str(md.get("content_hash") or "")
         chunk_id = str(md.get("chunk_id") or "")
@@ -192,7 +208,7 @@ def _index_chunks_file(
         idx.load()
         persisted_actual_dimension = (idx.state.embed or {}).get("actual_dim")
         previous_receipt = load_index_build_receipt(receipt_path)
-        current_docs = _scan_chunks_for_state(in_chunks_path)
+        current_docs = _scan_chunks_for_state(in_chunks_path, lease.deletions)
 
         if reindex:
             lease.publish_new()
@@ -244,6 +260,8 @@ def _index_chunks_file(
         def observe_dimensions(items: Iterable[EmbeddedChunk]) -> Iterator[EmbeddedChunk]:
             nonlocal observed_dimension
             for item in items:
+                # The input may have changed between the state scan and this second pass.
+                _check_deletion(item.metadata, lease.deletions)
                 dimension = len(item.vector)
                 if observed_dimension is None:
                     observed_dimension = dimension
