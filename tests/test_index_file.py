@@ -157,3 +157,16 @@ def test_index_file_signature_prefers_emitted_vector_dimension(
     assert body["embedding_dim"] == 9  # legacy declared-dimension field
     assert body["index_signature"]["embedding_dimension"] == 3
     assert file_client.get("/api/config").json()["index_signature"]["embedding_dimension"] == 3
+
+
+def test_empty_replacement_leaves_committed_chunks(file_client: TestClient) -> None:
+    _index_md(file_client)
+    response = file_client.post(
+        "/api/index/file",
+        data={"workspace_id": "ws1", "document_id": "gallery", "filename": "gallery.md", "mime_type": "text/markdown"},
+        files={"file": ("gallery.md", b"   \n", "text/markdown")},
+    )
+    assert response.status_code == 422
+    assert "no_extractable_text" in response.text
+    result = file_client.post("/api/retrieve", json={"workspace_id": "ws1", "question": "Kimi"})
+    assert result.json()["chunks"]

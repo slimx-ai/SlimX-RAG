@@ -107,13 +107,15 @@ class EmbeddingTokenCounter:
         *,
         max_tokens: int = 256,
         identity: str = "embedding-tokenizer:unknown",
+        document_prefix: str = "",
     ) -> None:
         self._tok = tokenizer
+        self._document_prefix = document_prefix
         self.max_tokens = max_tokens
         self.identity = identity
 
     def count(self, text: str) -> int:
-        text = text or ""
+        text = self._document_prefix + (text or "")
         encode = getattr(self._tok, "encode", None)
         if callable(encode):
             # verbose=False: measuring a whole parent before splitting legitimately exceeds the
@@ -330,6 +332,9 @@ class HuggingFaceEmbedder(Embedder):
             return EmbeddingTokenCounter(
                 tok,
                 max_tokens=self.max_seq_length or 256,
+                document_prefix=(
+                    "" if callable(getattr(self._model, "encode_document", None)) else self._document_prefix
+                ),
                 identity=(
                     f"hf:{self._model_id}@model:{model_revision}:tokenizer:{tokenizer_type}"
                     f"@{tokenizer_revision or 'vocab-bound'}:"

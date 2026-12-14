@@ -127,3 +127,11 @@ def test_chunk_ids_bind_effective_cap_and_counter_version(monkeypatch: pytest.Mo
 
     assert [chunk.chunk_id for chunk in base] != [chunk.chunk_id for chunk in lower_cap]
     assert [chunk.chunk_id for chunk in base] != [chunk.chunk_id for chunk in newer_counter]
+
+
+def test_long_heading_and_continuous_symbols_keep_decisive_tail() -> None:
+    raw = "# " + "Calibration " * 300 + "\n\n" + "A_42/" * 250 + "END_17"
+    doc = parse_document(DocumentSource(document_id="d", filename="limits.md", content=raw))
+    chunks = chunk_parsed_document(doc, token_counter=HeuristicTokenCounter(max_tokens=64))
+    assert all(c.token_count <= 64 for c in chunks)
+    assert any("END_17" in c.display_text and "END_17" in c.embedding_text and c.section for c in chunks)

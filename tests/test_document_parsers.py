@@ -226,3 +226,11 @@ def test_registry_raises_on_unsupported() -> None:
     registry.register(PdfParser())  # only PDF; no catch-all text parser
     with pytest.raises(UnsupportedDocumentError):
         registry.parse(DocumentSource(document_id="d", filename="x.bin", content="hi"))
+
+
+def test_repeated_units_and_qualifiers_remain_on_each_page(monkeypatch: pytest.MonkeyPatch) -> None:
+    reader = _FakeReader(None)
+    reader.pages = [_FakePage(f"Weight (kg)\nLot {i} costs EUR 9\nExcludes VAT") for i in range(5)]
+    monkeypatch.setattr(pdf_module, "PdfReader", lambda _: reader)
+    doc = PdfParser().parse(DocumentSource(document_id="d", filename="units.pdf", content=b"%PDF"))
+    assert [p.page_number for p in doc.pages if "Weight (kg)" in p.text and "Excludes VAT" in p.text] == [1, 2, 3, 4, 5]

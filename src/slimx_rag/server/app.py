@@ -417,6 +417,8 @@ def _chunks_to_documents(
     lexical/exact matching see the entity), while the clean ``display_text`` and the
     page/section/parent identity ride in metadata for citations and inspection.
     """
+    if not chunks:
+        raise HTTPException(status_code=422, detail={"code": "no_extractable_text", "retryable": False})
     docs: list[Document] = []
     for ch in chunks:
         docs.append(
