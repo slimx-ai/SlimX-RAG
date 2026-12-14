@@ -7,6 +7,8 @@ import os
 import secrets
 import threading
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Literal
 
@@ -37,6 +39,7 @@ from slimx_rag.index import (
     resolve_embedding_dimension,
     write_index_build_receipt,
 )
+from slimx_rag.index.publication import LocalPublication, deletion_record, is_deleted
 from slimx_rag.index.types import SearchResult
 from slimx_rag.retrieval import (
     Bm25Index,
@@ -850,14 +853,14 @@ _lexical_token: tuple[object, ...] | None = None
 def _index_token(path: Path) -> tuple[object, ...]:
     try:
         st = path.stat()
-        return (str(path), st.st_mtime_ns, st.st_size)
+        return (str(path), st.st_ino, st.st_mtime_ns, st.st_size)
     except OSError:
         return (str(path), -1, -1)
 
 
 def _cache_key() -> tuple[object, ...]:
     settings = _index_settings()
-    return (_index_token(_index_path()), settings.backend, repr(settings.backend_config), str(_state_path()))
+    return (_index_token(_index_path()), settings.backend, repr(settings.backend_config), _index_token(_state_path()))
 
 
 def _current_backend() -> IndexBackend:
@@ -888,6 +891,70 @@ def _reset_index_cache() -> None:
         _backend_token = None
         _lexical = None
         _lexical_token = None
+
+
+def _local_index() -> bool:
+    return (_index_settings().backend or "local").lower().strip() == "local"
+
+
+class _PublicationIncomplete(HTTPException):
+    def __init__(self) -> None:
+        super().__init__(
+            status_code=503,
+            detail={
+                "code": "index_publication_incomplete",
+                "retryable": True,
+                "owner_action": "Restore access to the index and state volumes, then check /ready before retrying.",
+            },
+        )
+
+
+def _recover_publication(publication: LocalPublication, lease: IndexInstanceLease) -> None:
+    try:
+        if publication.recover(lease.instance_id):
+            _reset_index_cache()
+    except (OSError, ValueError) as exc:
+        raise _PublicationIncomplete() from exc
+
+
+@contextmanager
+def _locked_corpus(*, create: bool = False, query: bool = False) -> Iterator[IndexInstanceLease]:
+    """Serialize recovery and all service access to the published files, including hot reads."""
+    with _index_lock, locked_index_instance(_index_instance_id_path(), create=False, sync_owner=not query) as lease:
+        if _local_index():
+            _recover_publication(LocalPublication(_index_path(), _state_path()), lease)
+        # A delete on a pristine volume may have been interrupted before first use.
+        if create and lease.instance_id is None:
+            lease.publish_new()
+        yield lease
+
+
+def _check_live(lease: IndexInstanceLease, doc_id: str) -> None:
+    if is_deleted(lease.deletions, doc_id):
+        raise HTTPException(status_code=409, detail={"code": "document_deleted", "retryable": False})
+
+
+@contextmanager
+def _mutation(lease: IndexInstanceLease, *, retiring: str | None = None) -> Iterator[None]:
+    """Caller holds the corpus lock until commit or eviction and recovery."""
+    publication = LocalPublication(_index_path(), _state_path()) if _local_index() else None
+    if publication and publication.directory.exists():
+        # Cleanup was deferred on this lease. Never reuse the previous undo files.
+        raise _PublicationIncomplete()
+    try:
+        if publication:
+            publication.prepare(lease.instance_id, retiring)
+        yield
+        if retiring is not None:
+            deletion_record(lease.deletions, retiring).touch(mode=0o600, exist_ok=False)
+        _mark_index_written()
+        if publication:
+            publication.finish()
+    except BaseException:
+        _reset_index_cache()
+        if publication:
+            _recover_publication(publication, lease)
+        raise
 
 
 @app.get("/health")
@@ -962,7 +1029,7 @@ def ready(authorization: str | None = Header(default=None)) -> JSONResponse:
         # Identity, durable receipt, backend inspection, and active signature comparison are
         # one critical section. Reset/index cannot race a success response into describing a
         # different corpus instance.
-        with _index_lock, locked_index_instance(_index_instance_id_path(), create=True) as lease:
+        with _locked_corpus(create=True) as lease:
             # Reset writes the embedding override under this same lease. Re-read settings
             # here so readiness cannot validate a new corpus with a pre-reset snapshot.
             index_settings = _index_settings()
@@ -1073,6 +1140,8 @@ def ready(authorization: str | None = Header(default=None)) -> JSONResponse:
                     "index_signature_source": ("persisted_build" if receipt is not None else "configured_partial"),
                 },
             )
+    except _PublicationIncomplete:
+        return not_ready("index_publication_incomplete")
     except TimeoutError as exc:
         return not_ready("index_instance_id_unavailable", detail=type(exc).__name__)
     except Exception as exc:  # noqa: BLE001 — readiness surfaces a reason, never raises
@@ -1086,6 +1155,8 @@ def config(authorization: str | None = Header(default=None)) -> dict[str, Any]:
     # backend. The durable receipt is authoritative; otherwise return an explicitly partial
     # configured identity from local state/settings only.
     with locked_index_instance(_index_instance_id_path(), create=False) as lease:
+        if _local_index() and LocalPublication(_index_path(), _state_path()).has_pending():
+            raise _PublicationIncomplete()
         # Reset writes the embedding override under this lease, so settings are part of the
         # same immutable response snapshot as identity, receipt, and state.
         index_settings = _index_settings()
@@ -1195,7 +1266,7 @@ def set_embedding(payload: EmbeddingConfigRequest, authorization: str | None = H
     # not name one; never adopt the image's env revision into the file.
     keep_persisted_revision = override_revision is not None and revision == override_revision
     try:
-        with _index_lock, locked_index_instance(_index_instance_id_path(), create=True) as lease:
+        with _locked_corpus(create=True) as lease:
             new_instance_id = _reset_index(
                 index_settings,
                 lease=lease,
@@ -1275,7 +1346,7 @@ def reset_index_endpoint(
     embedding_dimension = resolve_embedding_dimension(configured_dimension=embedder.dim or embed_settings.dim)
 
     try:
-        with _index_lock, locked_index_instance(_index_instance_id_path(), create=False) as lease:
+        with _locked_corpus() as lease:
             # Embedding configuration is mutable through the sibling admin route. Refuse a
             # preflight snapshot that changed while this request waited for the reset lock.
             if (
@@ -1457,9 +1528,7 @@ def reset_index_endpoint(
     )
 
 
-def _hybrid_retrieve_response(
-    payload: QuestionRequest, backend: IndexBackend, embed_settings: EmbedSettings
-) -> dict[str, Any]:
+def _hybrid_retrieve_response(payload: QuestionRequest, embed_settings: EmbedSettings) -> dict[str, Any]:
     """Run multi-stage hybrid retrieval and shape the rich, inspectable response."""
     started = time.perf_counter()
     question = payload.question
@@ -1479,6 +1548,10 @@ def _hybrid_retrieve_response(
                 return False
         return True
 
+    with _locked_corpus(query=True) as snapshot:
+        index_settings = _index_settings()
+        generation = snapshot.instance_id
+
     # Embed the query once, OFF the index lock (and off any per-request model rebuild).
     embedder = _embedder_or_503(embed_settings)
     with _embed_lock:
@@ -1486,14 +1559,30 @@ def _hybrid_retrieve_response(
 
     meta_cache: dict[str, dict[str, object]] = {}
     record_cache: dict[str, ChunkRecord | None] = {}
-    top_k = payload.top_k or _index_settings().top_k
+    top_k = payload.top_k or index_settings.top_k
     settings = _retrieval_settings()
     if top_k > settings.final_parents:
         # The caller's top_k is the budget; the configured parent cap is only a floor. Otherwise
         # a request for eight passages silently received at most six distinct parents.
         settings = dataclasses.replace(settings, final_parents=top_k)
 
-    with _index_lock:
+    with _locked_corpus(query=True) as lease:
+        if (
+            lease.instance_id != generation
+            or _embed_settings() != embed_settings
+            or _index_settings() != index_settings
+        ):
+            raise HTTPException(
+                status_code=409,
+                detail={
+                    "code": "index_generation_changed_retry",
+                    "retryable": True,
+                    "owner_action": "Retry retrieval against the current corpus generation.",
+                },
+            )
+        # Eviction cannot revoke a backend reference held across embedding. Acquire
+        # only here, so both BM25 and dense search see the same committed corpus.
+        backend = _current_backend()
         lexical = _current_lexical(backend)
 
         def dense_search(_q: str, k: int) -> list[tuple[str, float]]:
@@ -1572,7 +1661,7 @@ def _hybrid_retrieve_response(
         "query": question,
         "chunks": chunks_out,
         "embed": {"provider": embed_settings.provider, "model": model, "dim": embed_settings.dim},
-        "vector_backend": _index_settings().backend,
+        "vector_backend": index_settings.backend,
         "elapsed_ms": elapsed_ms,
         "retrieval_strategy": trace["strategy"],
         "trace": trace,
@@ -1593,11 +1682,7 @@ def retrieve_endpoint(payload: QuestionRequest, authorization: str | None = Head
 
 
 def _retrieve_response(payload: QuestionRequest, embed_settings: EmbedSettings) -> dict[str, Any]:
-    backend = _current_backend()
-    # Hybrid retrieval needs to enumerate the corpus (BM25) and read chunk metadata, which
-    # only the in-memory local backend supports. Remote/ANN backends use the legacy dense
-    # path (still enforcing scope or raising ScopeNotSupportedError).
-    if not getattr(backend, "supports_inmemory_scope_filter", False):
+    if not _local_index():
         try:
             with _index_lock:
                 result = retrieve(
@@ -1609,12 +1694,12 @@ def _retrieve_response(payload: QuestionRequest, embed_settings: EmbedSettings) 
                     top_k=payload.top_k,
                     workspace_id=payload.workspace_id,
                     document_ids=payload.document_ids,
-                    backend=backend,
+                    backend=_current_backend(),
                 )
         except ScopeNotSupportedError as e:
             raise HTTPException(status_code=400, detail=str(e)) from e
         return result.to_dict()
-    return _hybrid_retrieve_response(payload, backend, embed_settings)
+    return _hybrid_retrieve_response(payload, embed_settings)
 
 
 @app.post("/api/index")
@@ -1630,15 +1715,16 @@ def index_endpoint(payload: IndexRequest, authorization: str | None = Header(def
     _check_token(authorization)
     # Snapshot the corpus generation and every signature-shaping setting before off-lock
     # chunking/embedding. The final write lease rejects work that crossed a reset.
-    with locked_index_instance(_index_instance_id_path(), create=False) as snapshot_lease:
+    kb_relpath = f"{payload.workspace_id}/{payload.document_id}"
+    doc_id = path_id(kb_relpath)
+    with _locked_corpus() as snapshot_lease:
+        _check_live(snapshot_lease, doc_id)
         expected_instance_id = snapshot_lease.instance_id
         embed_settings = _embed_settings()
         index_settings = _index_settings()
         chunk_settings = _chunk_settings()
         structured_chunk_settings = _structured_chunk_settings()
 
-    kb_relpath = f"{payload.workspace_id}/{payload.document_id}"
-    doc_id = path_id(kb_relpath)
     ch = content_hash(payload.text)
     metadata: dict[str, Any] = {
         "doc_id": doc_id,
@@ -1691,14 +1777,15 @@ def index_endpoint(payload: IndexRequest, authorization: str | None = Header(def
     items: list[EmbeddedChunk] = _embed_or_503(chunks, embed_settings=embed_settings, embedder=embedder)
 
     try:
-        return _publish_text_document(
+        upserted, total, _, signature, pipeline, build_receipt = _publish_document(
+            ingest_mode="text",
             doc_id=doc_id,
             content_hash_value=ch,
             items=items,
             expected_instance_id=expected_instance_id,
             embed_settings=embed_settings,
             index_settings=index_settings,
-            chunk_settings=chunk_settings,
+            text_chunk_settings=chunk_settings,
             structured_chunk_settings=structured_chunk_settings,
             embedder=embedder,
             token_counter=token_counter,
@@ -1709,115 +1796,13 @@ def index_endpoint(payload: IndexRequest, authorization: str | None = Header(def
     except Exception as exc:  # noqa: BLE001
         raise _service_failure(exc) from exc
 
-
-def _publish_text_document(
-    *,
-    doc_id: str,
-    content_hash_value: str,
-    items: list[EmbeddedChunk],
-    expected_instance_id: str | None,
-    embed_settings: EmbedSettings,
-    index_settings: IndexSettings,
-    chunk_settings: ChunkSettings,
-    structured_chunk_settings: StructuredChunkSettings,
-    embedder: Embedder,
-    token_counter: TokenCounter,
-    parsed: ParsedDocument,
-) -> dict[str, Any]:
-    ch = content_hash_value
-    with _index_lock, locked_index_instance(_index_instance_id_path(), create=False) as lease:
-        if lease.instance_id != expected_instance_id:
-            raise HTTPException(
-                status_code=409,
-                detail={
-                    "code": "index_generation_changed_retry",
-                    "retryable": True,
-                    "owner_action": "Retry indexing against the current corpus generation.",
-                },
-            )
-        if (
-            _embed_settings() != embed_settings
-            or _index_settings() != index_settings
-            or _chunk_settings() != chunk_settings
-            or _structured_chunk_settings() != structured_chunk_settings
-        ):
-            raise HTTPException(
-                status_code=409,
-                detail={
-                    "code": "index_configuration_changed_retry",
-                    "retryable": True,
-                    "owner_action": "Refresh readiness and retry indexing with the current configuration.",
-                },
-            )
-        if lease.instance_id is None:
-            lease.publish_new()
-        assert lease.instance_id is not None
-        previous_receipt = load_index_build_receipt(_index_build_receipt_path())
-        idx = _current_backend()  # hot backend; load is amortized across posts
-        persisted_actual_dimension = (idx.state.embed or {}).get("actual_dim")
-        actual_dimension = resolve_embedding_dimension(
-            emitted_dimension=(len(items[0].vector) if items else None),
-            backend_dimension=idx.dim,
-            persisted_actual_dimension=persisted_actual_dimension,
-        )
-        embedding_dimension = resolve_embedding_dimension(
-            emitted_dimension=actual_dimension,
-            configured_dimension=embedder.dim or embed_settings.dim,
-        )
-        candidate_signature = _index_signature_contract(
-            index_settings=index_settings,
-            embed_settings=embed_settings,
-            embedding_dimension=embedding_dimension,
-            index_instance_id=lease.instance_id,
-            structured_token_counter=token_counter,
-            text_chunk_settings=chunk_settings,
-            file_chunk_settings=structured_chunk_settings,
-            index_schema_version=idx.state.version,
-        )
-        if previous_receipt is None and (len(idx) > 0 or bool(idx.state.docs)):
-            raise HTTPException(status_code=409, detail="index_build_receipt_missing_reindex_required")
-        if previous_receipt is not None and (
-            previous_receipt.index_signature.index_instance_id != lease.instance_id
-            or previous_receipt.index_signature.compatibility_fingerprint
-            != candidate_signature.compatibility_fingerprint
-        ):
-            raise HTTPException(status_code=409, detail="index_signature_mismatch_reindex_required")
-
-        idx.delete_doc(doc_id)  # replace this document's chunks (bookkept + swept); no-op when new
-        upserted = idx.upsert(items, skip_existing=False)
-        idx.set_embed_config(embed_settings, dimension=actual_dimension)
-        idx.save()
-        _mark_index_written()  # our own write must not trigger a reload on the next read
-        chunk_ids = [item.chunk_id for item in items]
-        idx.commit_doc_state(doc_id, ch, chunk_ids)
-        total = len(idx)
-        index_schema_version = idx.state.version
-        signature = _index_signature_contract(
-            index_settings=index_settings,
-            embed_settings=embed_settings,
-            embedding_dimension=embedding_dimension,
-            index_instance_id=lease.instance_id,
-            structured_token_counter=token_counter,
-            text_chunk_settings=chunk_settings,
-            file_chunk_settings=structured_chunk_settings,
-            index_schema_version=index_schema_version,
-        )
-        pipeline = {
-            "ingest_mode": "text",
-            "chunker": "structured-token",
-            "chunk_config_fingerprint": signature.file_chunk_config_fingerprint,
-            "parser": {"name": parsed.parser_name, "version": parsed.parser_version},
-            "source_type": parsed.source_type,
-        }
-        build_receipt = write_index_build_receipt(_index_build_receipt_path(), signature, document_pipeline=pipeline)
-
     model = embed_settings.hf_model if embed_settings.provider == "hf" else embed_settings.model
     index_signature = signature.to_dict()
     return {
         "status": "ready",
         "doc_id": doc_id,
         "rag_index_ref": f"slimx-rag:{doc_id}",
-        "chunk_count": len(chunk_ids),
+        "chunk_count": len(items),
         "upserted": upserted,
         "total": total,
         "vector_backend": index_settings.backend,
@@ -1850,7 +1835,10 @@ def index_file_endpoint(
     workspace_id = _validate_identifier("workspace_id", workspace_id)
     document_id = _validate_identifier("document_id", document_id)
     # Snapshot generation/settings before parsing and embedding outside the mutation lock.
-    with locked_index_instance(_index_instance_id_path(), create=False) as snapshot_lease:
+    kb_relpath = f"{workspace_id}/{document_id}"
+    doc_id = path_id(kb_relpath)
+    with _locked_corpus() as snapshot_lease:
+        _check_live(snapshot_lease, doc_id)
         expected_instance_id = snapshot_lease.instance_id
         embed_settings = _embed_settings()
         index_settings = _index_settings()
@@ -1891,8 +1879,6 @@ def index_file_endpoint(
     chunks = chunk_parsed_document(parsed, settings=structured_chunk_settings, token_counter=token_counter)
     timings["chunk_ms"] = int((time.perf_counter() - t1) * 1000)
 
-    kb_relpath = f"{workspace_id}/{document_id}"
-    doc_id = path_id(kb_relpath)
     ch_hash = content_hash("\n\n".join(p.text for p in parsed.pages))
     docs = _chunks_to_documents(
         chunks,
@@ -1909,7 +1895,8 @@ def index_file_endpoint(
 
     t3 = time.perf_counter()
     try:
-        publish = _publish_file_document(
+        publish = _publish_document(
+            ingest_mode="file",
             doc_id=doc_id,
             content_hash_value=ch_hash,
             items=items,
@@ -1961,8 +1948,9 @@ def index_file_endpoint(
     }
 
 
-def _publish_file_document(
+def _publish_document(
     *,
+    ingest_mode: Literal["text", "file"],
     doc_id: str,
     content_hash_value: str,
     items: list[EmbeddedChunk],
@@ -1975,8 +1963,8 @@ def _publish_file_document(
     token_counter: TokenCounter,
     parsed: ParsedDocument,
 ) -> tuple[int, int, bool, IndexSignature, dict[str, Any], IndexBuildReceipt]:
-    ch_hash = content_hash_value
-    with _index_lock, locked_index_instance(_index_instance_id_path(), create=False) as lease:
+    with _locked_corpus() as lease:
+        _check_live(lease, doc_id)
         if lease.instance_id != expected_instance_id:
             raise HTTPException(
                 status_code=409,
@@ -2015,7 +2003,7 @@ def _publish_file_document(
             emitted_dimension=actual_dimension,
             configured_dimension=embedder.dim or embed_settings.dim,
         )
-        candidate_signature = _index_signature_contract(
+        signature = _index_signature_contract(
             index_settings=index_settings,
             embed_settings=embed_settings,
             embedding_dimension=embedding_dimension,
@@ -2029,44 +2017,34 @@ def _publish_file_document(
             raise HTTPException(status_code=409, detail="index_build_receipt_missing_reindex_required")
         if previous_receipt is not None and (
             previous_receipt.index_signature.index_instance_id != lease.instance_id
-            or previous_receipt.index_signature.compatibility_fingerprint
-            != candidate_signature.compatibility_fingerprint
+            or previous_receipt.index_signature.compatibility_fingerprint != signature.compatibility_fingerprint
         ):
             raise HTTPException(status_code=409, detail="index_signature_mismatch_reindex_required")
 
-        idx.delete_doc(doc_id)
-        upserted = idx.upsert(items, skip_existing=False)
-        idx.set_embed_config(embed_settings, dimension=actual_dimension)
-        idx.save()
-        _mark_index_written()
-        idx.commit_doc_state(doc_id, ch_hash, [it.chunk_id for it in items])
-        total = len(idx)
-        lexical_capable = bool(getattr(idx, "supports_inmemory_scope_filter", False))
-        index_schema_version = idx.state.version
-        signature = _index_signature_contract(
-            index_settings=index_settings,
-            embed_settings=embed_settings,
-            embedding_dimension=embedding_dimension,
-            index_instance_id=lease.instance_id,
-            structured_token_counter=token_counter,
-            text_chunk_settings=text_chunk_settings,
-            file_chunk_settings=structured_chunk_settings,
-            index_schema_version=index_schema_version,
-        )
-        parser_pipeline: dict[str, object] = {
-            "name": parsed.parser_name,
-            "version": parsed.parser_version,
-            "extraction_backend": parsed.metadata.get("extraction_backend") or "builtin",
-            "extraction_backend_version": (parsed.metadata.get("extraction_backend_version") or parsed.parser_version),
-        }
+        parser_pipeline: dict[str, object] = {"name": parsed.parser_name, "version": parsed.parser_version}
+        if ingest_mode == "file":
+            parser_pipeline.update(
+                extraction_backend=parsed.metadata.get("extraction_backend") or "builtin",
+                extraction_backend_version=parsed.metadata.get("extraction_backend_version") or parsed.parser_version,
+            )
         pipeline = {
-            "ingest_mode": "file",
+            "ingest_mode": ingest_mode,
             "chunker": "structured-token",
             "chunk_config_fingerprint": signature.file_chunk_config_fingerprint,
             "parser": parser_pipeline,
             "source_type": parsed.source_type,
         }
-        build_receipt = write_index_build_receipt(_index_build_receipt_path(), signature, document_pipeline=pipeline)
+        with _mutation(lease):
+            idx.delete_doc(doc_id)
+            upserted = idx.upsert(items, skip_existing=False)
+            idx.set_embed_config(embed_settings, dimension=actual_dimension)
+            idx.save()
+            idx.commit_doc_state(doc_id, content_hash_value, [it.chunk_id for it in items])
+            total = len(idx)
+            lexical_capable = idx.supports_inmemory_scope_filter
+            build_receipt = write_index_build_receipt(
+                _index_build_receipt_path(), signature, document_pipeline=pipeline
+            )
     return upserted, total, lexical_capable, signature, pipeline, build_receipt
 
 
@@ -2089,7 +2067,7 @@ def document_chunks_endpoint(
     document_id = _validate_identifier("document_id", document_id)
     doc_id = path_id(f"{workspace_id}/{document_id}")
     try:
-        with _index_lock:
+        with _locked_corpus():
             backend = _current_backend()
             entry = backend.state.docs.get(doc_id) or {}
             chunk_ids = [str(c) for c in (entry.get("chunk_ids") or [])]
@@ -2143,32 +2121,31 @@ def delete_document_endpoint(
 ) -> dict[str, Any]:
     """Permanently remove one document's chunks from the live index.
 
-    Identity is derived from workspace_id/document_id exactly as ``/api/index`` derives it,
-    so a caller that indexed a document can delete it. Idempotent: deleting an unknown /
-    already-deleted document is a no-op (``deleted_chunks`` 0), not a 404 — mirrors the
-    chunks endpoint. Reads and writes share one hot in-memory backend under ``_index_lock``,
-    so the next ``/api/retrieve`` no longer sees the chunks. State is committed strictly
-    after the backend save, the same crash-safety ordering as ``/api/index``.
+    Retire even an unknown identity so a delayed first insert cannot revive it.
+    Repeated deletion succeeds with zero removed chunks.
     """
     _check_token(authorization)
     workspace_id = _validate_identifier("workspace_id", workspace_id)
     document_id = _validate_identifier("document_id", document_id)
     doc_id = path_id(f"{workspace_id}/{document_id}")
     try:
-        with _index_lock:
+        with _locked_corpus(create=True) as lease:
             idx = _current_backend()
-            # Bookkept chunk ids plus an authoritative sweep of stray chunks tagged with this
-            # doc_id (a lost state commit must never leave deleted content retrievable).
-            bookkept, swept = idx.delete_doc_detailed(doc_id)
-            if bookkept or swept:
-                idx.save()
-                _mark_index_written()  # our own write must not trigger a reload on the next read
-            idx.forget_doc_state(doc_id)  # forget the doc -> chunk_ids bookkeeping (state last)
-            total = len(idx)
+            retiring = None if is_deleted(lease.deletions, doc_id) else doc_id
+            if retiring:
+                lease.enable_deletions()
+            with _mutation(lease, retiring=retiring):
+                bookkept, swept = idx.delete_doc_detailed(doc_id)
+                if bookkept or swept:
+                    idx.save()
+                idx.forget_doc_state(doc_id)
+                total = len(idx)
     except Exception as exc:  # noqa: BLE001
         raise _service_failure(exc) from exc
     return {
         "status": "deleted",
+        "workspace_id": workspace_id,
+        "deletion_fenced": _local_index(),
         "document_id": document_id,
         "doc_id": doc_id,
         "deleted_chunks": bookkept + swept,
@@ -2211,8 +2188,7 @@ def _retrieval_for_answer(payload: QuestionRequest, embed_settings: EmbedSetting
     as ``/api/retrieve`` on enumerable backends; only backends that cannot serve hybrid
     retrieval fall back to the legacy dense-only path.
     """
-    backend = _current_backend()
-    if not getattr(backend, "supports_inmemory_scope_filter", False):
+    if not _local_index():
         with _index_lock:
             return retrieve(
                 payload.question,
@@ -2223,9 +2199,9 @@ def _retrieval_for_answer(payload: QuestionRequest, embed_settings: EmbedSetting
                 top_k=payload.top_k,
                 workspace_id=payload.workspace_id,
                 document_ids=payload.document_ids,
-                backend=backend,
+                backend=_current_backend(),
             )
-    hybrid = _hybrid_retrieve_response(payload, backend, embed_settings)
+    hybrid = _hybrid_retrieve_response(payload, embed_settings)
     return RetrievalResult(
         query=str(hybrid["query"]),
         chunks=[

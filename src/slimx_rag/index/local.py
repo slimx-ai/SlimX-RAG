@@ -12,6 +12,7 @@ from slimx_rag.settings import IndexSettings
 from slimx_rag.utils.commons import _atomic_write_lines
 
 from .base import IndexBackend
+from .publication import LocalPublication
 from .types import IndexState, SearchResult
 
 
@@ -69,6 +70,9 @@ class LocalJsonlIndexBackend(IndexBackend):
         self._dirty = False
 
     def load(self) -> None:
+        # CLI and direct loaders cannot reconcile an interrupted HTTP write.
+        if LocalPublication(self.index_path, self.state_path).has_pending():
+            raise RuntimeError("index_publication_incomplete: recover with the service /ready endpoint")
         self._items.clear()
         self._dim = None
         self._dirty = True

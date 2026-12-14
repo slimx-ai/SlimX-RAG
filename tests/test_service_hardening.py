@@ -12,6 +12,8 @@ from __future__ import annotations
 
 import importlib
 import json
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
@@ -20,7 +22,7 @@ from fastapi.testclient import TestClient
 from slimx_rag.document import DocumentSource, parse_document
 from slimx_rag.document.parser import UnsupportedDocumentError
 from slimx_rag.document.structure import detect_source_type, looks_binary
-from slimx_rag.index import make_index_backend
+from slimx_rag.index import local, make_index_backend
 from slimx_rag.settings import IndexSettings
 
 server = importlib.import_module("slimx_rag.server.app")
@@ -61,6 +63,217 @@ def _retrieve(client: TestClient, question: str, **scope: object) -> list[tuple[
 
 
 # --- RAG-AUD-003: authoritative delete / replace ------------------------------------------
+
+
+_SCOPE = {"workspace_id": "w", "document_ids": ["a"]}
+_QUERY = {**_SCOPE, "question": "quokka"}
+
+
+def _fail_write(*args, **kwargs):
+    raise OSError("injected write failure")
+
+
+def _texts(client: TestClient) -> list[str]:
+    result = client.post("/api/retrieve", json=_QUERY)
+    assert result.status_code == 200, result.text
+    return [chunk["text"] for chunk in result.json()["chunks"]]
+
+
+@pytest.mark.parametrize("stage", ["first", "upsert", "text", "file", "state", "commit", "receipt", "forget"])
+def test_failed_publication_preserves_committed_files(client: TestClient, monkeypatch, tmp_path, stage):
+    if stage != "first":
+        assert _index(client, "w", "a", "Original pelican").status_code == 200
+    paths = [tmp_path / "out" / name for name in ("index.jsonl", "index_state.json", "index_build_receipt.json")]
+    before = [p.read_bytes() if p.exists() else None for p in paths]
+    expected = [] if stage == "first" else ["Original pelican"]
+
+    def publish():
+        if stage == "forget":
+            return client.delete("/api/documents/a?workspace_id=w")
+        if stage in {"file", "receipt"}:
+            return client.post(
+                "/api/index/file",
+                data={"workspace_id": "w", "document_id": "a", "filename": "a.txt"},
+                files={"file": ("a.txt", b"New quokka", "text/plain")},
+            )
+        return _index(client, "w", "a", "New quokka")
+
+    with monkeypatch.context() as fault:
+        backend = local.LocalJsonlIndexBackend
+        if stage == "state":
+            fault.setattr(server.IndexState, "save", _fail_write)
+        elif stage in {"upsert", "commit", "forget"}:
+            fault.setattr(backend, stage if stage == "upsert" else f"{stage}_doc_state", _fail_write)
+        elif stage == "receipt":
+            write = server.write_index_build_receipt
+
+            def fail_after_receipt(*args, **kwargs):
+                write(*args, **kwargs)
+                _fail_write()
+
+            fault.setattr(server, "write_index_build_receipt", fail_after_receipt)
+        else:
+            fault.setattr(local, "_atomic_write_lines", _fail_write)
+        assert publish().status_code == 503
+    assert _texts(client) == expected
+    assert [p.read_bytes() if p.exists() else None for p in paths] == before
+    assert _index(client, "w", "b", "Unrelated quokka").status_code == 200
+    server._reset_index_cache()
+    assert _texts(client) == expected
+    assert publish().status_code == 200
+    server._reset_index_cache()
+    assert _texts(client) == ([] if stage == "forget" else ["New quokka"])
+    assert _retrieve(client, "quokka", workspace_id="w", document_ids=["b"]) == [("w", "b")]
+    assert client.get("/ready").status_code == 200
+
+
+def test_cleanup_failure_blocks_only_writes(client: TestClient, monkeypatch, caplog):
+    from slimx_rag.index.publication import LocalPublication
+
+    assert _index(client, "w", "a", "Original pelican").status_code == 200
+    pub = LocalPublication(server._index_path(), server._state_path())
+    with monkeypatch.context() as fault:
+        fault.setattr(LocalPublication, "cleanup", _fail_write)
+        assert _index(client, "w", "a", "New quokka").status_code == 200
+        assert not pub.pending.exists()
+        backups = {p: p.read_bytes() for p in pub.directory.iterdir()}
+        assert len(backups) == 3
+        server._reset_index_cache()
+        assert client.get("/ready").status_code == 200
+        assert _texts(client) == ["New quokka"]
+        blocked = _index(client, "w", "b", "Unrelated")
+        assert blocked.status_code == 503 and blocked.json()["detail"]["retryable"]
+        assert {p: p.read_bytes() for p in pub.directory.iterdir()} == backups
+        assert _texts(client) == ["New quokka"]
+        assert "cleanup deferred" in caplog.text and "injected write failure" not in caplog.text
+    assert _index(client, "w", "b", "Unrelated").status_code == 200
+    assert not pub.directory.exists()
+    assert _texts(client) == ["New quokka"]
+
+
+def test_recovery_reuses_owned_links_and_preserves_unrelated_files(client: TestClient, monkeypatch):
+    from slimx_rag.index import publication
+
+    result = _index(client, "w", "a", "Original pelican")
+    instance = result.json()["index_signature"]["index_instance_id"]
+    index, state = server._index_path(), server._state_path()
+    pub = publication.LocalPublication(index, state)
+    pub.prepare(instance)
+    old = pub.directory / "0.undo"
+    staged = index.with_name(f".{index.name}.restore")
+    try:
+        staged.hardlink_to(old)
+    except OSError:
+        pytest.skip("fixture requires hard links")
+    index.unlink()
+    with monkeypatch.context() as fault:
+        fault.setattr(publication, "_atomic_write_lines", _fail_write)
+        # One interrupted relink, then a second restore with both names already linked.
+        fault.setattr(publication.LocalPublication, "finish", _fail_write)
+        with pytest.raises(OSError):
+            pub.recover(instance)
+        assert index.samefile(old) and not staged.exists()
+        staged.hardlink_to(old)
+        with pytest.raises(OSError):
+            pub.recover(instance)
+        assert index.samefile(old) and not staged.exists()
+    staged.write_text("unrelated")
+    index.unlink()
+    pub.recover(instance)
+    assert staged.read_text() == "unrelated" and not pub.pending.exists()
+    server._reset_index_cache()
+    assert _texts(client) == ["Original pelican"]
+
+
+def test_interrupted_recovery_blocks_access_until_restored(client: TestClient, monkeypatch):
+    from slimx_rag.index import publication
+
+    assert _index(client, "w", "a", "Original pelican").status_code == 200
+    with monkeypatch.context() as fault:
+        fault.setattr(local.LocalJsonlIndexBackend, "commit_doc_state", _fail_write)
+        fault.setattr(publication, "_restore", _fail_write)
+        failed = _index(client, "w", "a", "New quokka")
+        assert failed.status_code == 503 and failed.json()["detail"]["retryable"]
+        server._reset_index_cache()
+        assert client.get("/ready").json()["reason"] == "index_publication_incomplete"
+        assert client.get("/api/config").status_code == 503
+        assert client.get("/api/documents/a/chunks?workspace_id=w").status_code == 503
+        assert client.post("/api/retrieve", json=_QUERY).status_code == 503
+        assert client.delete("/api/documents/a?workspace_id=w").status_code == 503
+        assert _index(client, "w", "b", "Unrelated").status_code == 503
+    assert client.get("/ready").status_code == 200
+    assert _texts(client) == ["Original pelican"]
+    assert _index(client, "w", "a", "New quokka").status_code == 200
+    assert _texts(client) == ["New quokka"]
+
+
+def test_delete_retry_survives_reload(client: TestClient, monkeypatch, tmp_path):
+    a = _index(client, "w", "a", "Original pelican").json()["doc_id"]
+    assert _index(client, "w", "b", "Keep this").status_code == 200
+    url = "/api/documents/a?workspace_id=w"
+    with monkeypatch.context() as fault:
+        fault.setattr(local, "_atomic_write_lines", _fail_write)
+        assert client.delete(url).status_code == 503
+    assert client.delete(url).json()["deleted_chunks"] == 1
+    assert client.delete(url).json()["deleted_chunks"] == 0
+    server._reset_index_cache()
+    out = tmp_path / "out"
+    assert a not in server.IndexState.load(out / "index_state.json").docs
+    assert "pelican" not in (out / "index.jsonl").read_text()
+    assert client.get("/api/documents/a/chunks?workspace_id=w").json()["chunks"] == []
+    assert _texts(client) == []
+    assert _retrieve(client, "pelican", workspace_id="w") == [("w", "b")]
+    assert server._lexical.search("pelican", top_k=5) == []
+
+
+@pytest.mark.parametrize("route,change", [("retrieve", "fail"), ("ask", "fail"), ("retrieve", "ok"), ("ask", "reset")])
+def test_paused_reader_uses_authoritative_generation(client: TestClient, monkeypatch, route, change):
+    assert _index(client, "w", "a", "Original pelican").status_code == 200
+    assert _index(client, "other", "a", "Out of scope").status_code == 200
+    paused, resume = threading.Event(), threading.Event()
+    # Let the writer embed by pausing just after the query releases the model lock.
+    # An admin reset needs no document embedding, so exercise it inside embed_query.
+    target, method = server, "_retrieval_settings"
+    if change == "reset":
+        target, method = type(server.get_cached_embedder(server._embed_settings())), "embed_query"
+    original = getattr(target, method)
+
+    def pause(*args):
+        result = original(*args)
+        paused.set()
+        assert resume.wait(10)
+        return result
+
+    monkeypatch.setattr(target, method, pause)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        reader = pool.submit(client.post, f"/api/{route}", json=_QUERY)
+        try:
+            assert paused.wait(10)
+            if change == "fail":
+                with monkeypatch.context() as fault:
+                    fault.setattr(local, "_atomic_write_lines", _fail_write)
+                    assert _index(client, "w", "a", "New quokka").status_code == 503
+                # Even explicit eviction cannot revoke the reader's old reference.
+                server._reset_index_cache()
+            elif change == "reset":
+                assert client.post("/api/admin/embedding", json={"model": "changed"}).status_code == 200
+            else:
+                assert _index(client, "w", "a", "New quokka").status_code == 200
+        finally:
+            resume.set()
+        res = reader.result(timeout=10)
+    if change == "reset":
+        assert res.status_code == 409 and res.json()["detail"]["retryable"]
+        return
+    assert res.status_code == 200, res.text
+    chunks = (res.json() if route == "retrieve" else res.json()["retrieval"])["chunks"]
+    expected = ["Original pelican" if change == "fail" else "New quokka"]
+    fresh = _texts(client)
+    hits = server._lexical.search("quokka", top_k=5)
+    assert ([c["text"] for c in chunks], fresh, len(hits)) == (expected, expected, int(change == "ok"))
+    if change == "fail":
+        assert {cid for cid, _ in server._lexical.search("pelican", top_k=5)} == {chunks[0]["chunk_id"]}
+        assert len(server._lexical) == 2
 
 
 def _lose_state_commit(state_path: Path) -> None:
@@ -462,3 +675,81 @@ def test_identifier_that_lives_only_in_an_empty_heading_stays_reachable(client: 
     assert top["metadata"]["exact_match"] is True  # matched through the ancestor heading
     listing = client.get("/api/documents/spec/chunks", params={"workspace_id": "w"}).json()["chunks"]
     assert all("Module MAX_PAYLOAD_KG" not in (c["text"] or "") or "Path:" not in c["text"] for c in listing)
+
+
+@pytest.mark.parametrize("file,replacement", [(False, False), (True, True)])
+def test_delete_retires_inflight_and_future_ingest(client: TestClient, monkeypatch, file, replacement):
+    if replacement:
+        assert _index(client, "w", "a", "Original pelican").status_code == 200
+        assert _index(client, "w", "a", "Updated pelican").status_code == 200
+
+    def send():
+        if file:
+            return client.post(
+                "/api/index/file",
+                data={"workspace_id": "w", "document_id": "a", "filename": "a.txt"},
+                files={"file": ("a.txt", b"Late quokka", "text/plain")},
+            )
+        return _index(client, "w", "a", "Late quokka")
+
+    paused, resume = threading.Event(), threading.Event()
+    publish = server._publish_document
+
+    def pause(**kwargs):
+        paused.set()
+        assert resume.wait(10)
+        return publish(**kwargs)
+
+    with monkeypatch.context() as fault, ThreadPoolExecutor(max_workers=1) as pool:
+        fault.setattr(server, "_publish_document", pause)
+        pending = pool.submit(send)
+        try:
+            assert paused.wait(10)
+            ack = client.delete("/api/documents/a?workspace_id=w").json()
+            assert ack["deleted_chunks"] == int(replacement)
+        finally:
+            resume.set()
+        late = pending.result(timeout=10)
+
+    server._reset_index_cache()
+    for response in (late, send()):
+        assert response.status_code == 409, response.text
+        assert response.json()["detail"] == {"code": "document_deleted", "retryable": False}
+    assert ack["workspace_id"] == "w" and ack["deletion_fenced"] is True
+    assert _texts(client) == []
+    assert _index(client, "other", "a", "Allowed").status_code == 200
+    assert client.post("/api/admin/embedding", json={"model": "changed"}).status_code == 200
+    assert send().json()["detail"]["code"] == "document_deleted"
+    assert _index(client, "w", "new", "Recreated").status_code == 200
+
+
+def test_delete_commit_failure_and_cli_rebuild(client, tmp_path, monkeypatch, caplog):
+    from slimx_rag.cli import main
+    from slimx_rag.index.publication import LocalPublication
+
+    assert _index(client, "w", "a.md", "Pelican").status_code == 200
+    pub = LocalPublication(server._index_path(), server._state_path())
+    unlink = Path.unlink
+
+    def interrupt(path, *args, **kwargs):
+        if path == pub.pending:
+            raise OSError("marker removal interrupted")
+        unlink(path, *args, **kwargs)
+
+    url = "/api/documents/a.md?workspace_id=w"
+    with monkeypatch.context() as fault:
+        fault.setattr(Path, "unlink", interrupt)
+        assert client.delete(url).status_code == 503
+        assert client.get("/ready").status_code == 503
+    assert _retrieve(client, "Pelican", workspace_id="w") == [("w", "a.md")]
+    assert _index(client, "w", "a.md", "Still live").status_code == 200
+    assert client.delete(url).json()["deletion_fenced"] is True
+    kb = tmp_path / "kb"
+    (kb / "w").mkdir(parents=True)
+    file = kb / "w" / "a.md"
+    file.write_text("Old export")
+    args = ["run", "--kb-dir", str(kb), "--out-dir", str(tmp_path / "out"), "--reindex"]
+    assert main(args) == 1 and "document_deleted" in caplog.text
+    file.rename(kb / "w" / "fresh.md")
+    assert main(args) == 0
+    assert _index(client, "w", "a.md", "Retry").json()["detail"]["code"] == "document_deleted"

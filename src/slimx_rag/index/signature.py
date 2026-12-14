@@ -61,6 +61,7 @@ INDEX_INSTANCE_ID_FILENAME = "index_instance_id"
 INDEX_BUILD_RECEIPT_FILENAME = "index_build_receipt.json"
 INDEX_BUILD_RECEIPT_VERSION = "index-build-receipt-v1"
 _INDEX_INSTANCE_ID_PREFIX = "idx_"
+_DELETION_FORMAT = "\ndeletions-v1"
 _LOCK_STALE_SECONDS = 60.0
 _LOCK_INITIALIZATION_GRACE_SECONDS = 1.0
 
@@ -501,6 +502,10 @@ def load_index_build_receipt(path: Path) -> IndexBuildReceipt | None:
     return receipt
 
 
+def deletion_directory(artifact: Path) -> Path:
+    return artifact.parent / ".slimx-deleted"
+
+
 def _read_index_instance_id(path: Path) -> str | None:
     try:
         existing = path.read_text(encoding="utf-8").strip()
@@ -508,6 +513,10 @@ def _read_index_instance_id(path: Path) -> str | None:
         return None
     if not existing:
         raise RuntimeError(f"Empty index instance id in {path}")
+    if existing.endswith(_DELETION_FORMAT):
+        if not deletion_directory(path).is_dir():
+            raise RuntimeError("Missing document deletion records")
+        existing = existing.removesuffix(_DELETION_FORMAT)
     suffix = existing.removeprefix(_INDEX_INSTANCE_ID_PREFIX)
     if (
         not existing.startswith(_INDEX_INSTANCE_ID_PREFIX)
@@ -613,7 +622,7 @@ def _recover_stale_instance_lock(lock_path: Path) -> bool:
         os.close(descriptor)
 
 
-def _acquire_instance_lock(path: Path) -> tuple[Path, str, int]:
+def _acquire_instance_lock(path: Path, *, sync_owner: bool) -> tuple[Path, str, int]:
     path.parent.mkdir(parents=True, exist_ok=True)
     lock_path = _instance_lock_path(path)
     token = secrets.token_hex(16)
@@ -636,7 +645,10 @@ def _acquire_instance_lock(path: Path) -> tuple[Path, str, int]:
                 "advisory_lock": fcntl is not None,
             }
             os.write(descriptor, (json.dumps(owner, sort_keys=True) + "\n").encode("utf-8"))
-            os.fsync(descriptor)
+            # A POSIX query only needs live exclusion. The kernel releases flock on
+            # process exit, and the temporary owner file is removed on normal release.
+            if sync_owner or fcntl is None:
+                os.fsync(descriptor)
         except Exception:
             _unlock_descriptor(descriptor)
             os.close(descriptor)
@@ -661,9 +673,23 @@ class IndexInstanceLease:
     path: Path
     instance_id: str | None
 
+    @property
+    def deletions(self) -> Path:
+        return deletion_directory(self.path)
+
+    def enable_deletions(self) -> None:
+        # Keep the public generation stable but make older writers reject this volume.
+        assert self.instance_id is not None
+        self.deletions.mkdir(mode=0o700, exist_ok=True)
+        self._write(self.instance_id)
+
+    def _write(self, instance_id: str) -> None:
+        suffix = _DELETION_FORMAT if self.deletions.is_dir() else ""
+        _atomic_write_text(self.path, instance_id + suffix + "\n")
+
     def publish_new(self) -> str:
         instance_id = f"{_INDEX_INSTANCE_ID_PREFIX}{secrets.token_hex(16)}"
-        _atomic_write_text(self.path, instance_id + "\n")
+        self._write(instance_id)
         self.instance_id = instance_id
         return instance_id
 
@@ -673,10 +699,10 @@ class IndexInstanceLease:
 
 
 @contextmanager
-def locked_index_instance(path: Path, *, create: bool) -> Iterator[IndexInstanceLease]:
+def locked_index_instance(path: Path, *, create: bool, sync_owner: bool = True) -> Iterator[IndexInstanceLease]:
     """Hold the cross-process corpus identity lock while reading or mutating its receipt."""
     path = Path(path)
-    lock_path, token, descriptor = _acquire_instance_lock(path)
+    lock_path, token, descriptor = _acquire_instance_lock(path, sync_owner=sync_owner)
     try:
         lease = IndexInstanceLease(path=path, instance_id=_read_index_instance_id(path))
         if create and lease.instance_id is None:
