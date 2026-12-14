@@ -138,6 +138,7 @@ def test_config_returns_persisted_receipt_when_current_settings_change(
     )
     ready = client.get("/ready")
     assert ready.status_code == 503
+    assert client.post("/api/retrieve", json={"question": "SlimX"}).status_code == 409
     assert ready.json()["reason"] == "index_signature_mismatch"
     assert ready.json()["index_signature"]["compatibility_fingerprint"] == baseline["compatibility_fingerprint"]
 

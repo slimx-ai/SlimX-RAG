@@ -329,12 +329,15 @@ class HuggingFaceEmbedder(Embedder):
             if tokenizer_revision is None and vocab_fingerprint is None:
                 raise RuntimeError("Could not resolve Hugging Face tokenizer revision or vocabulary identity")
             tokenizer_type = f"{type(tok).__module__}.{type(tok).__qualname__}"
+            prompts = getattr(self._model, "prompts", {}) or {}
+            default = prompts.get(getattr(self._model, "default_prompt_name", None), "")
+            prefix = default + self._document_prefix
+            if callable(getattr(self._model, "encode_document", None)):
+                prefix = next((prompts[k] for k in ("document", "passage", "corpus") if k in prompts), default)
             return EmbeddingTokenCounter(
                 tok,
                 max_tokens=self.max_seq_length or 256,
-                document_prefix=(
-                    "" if callable(getattr(self._model, "encode_document", None)) else self._document_prefix
-                ),
+                document_prefix=prefix,
                 identity=(
                     f"hf:{self._model_id}@model:{model_revision}:tokenizer:{tokenizer_type}"
                     f"@{tokenizer_revision or 'vocab-bound'}:"

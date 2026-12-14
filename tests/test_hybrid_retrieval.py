@@ -140,6 +140,7 @@ def test_filtered_bm25_matches_building_only_the_allowed_passages() -> None:
 def test_multilingual_identifiers_and_dates() -> None:
     from slimx_rag.retrieval.tokenize import lexical_tokens, query_identifiers, query_intent
 
+    assert lexical_tokens("تَارِيخ C++ C#") == ["تاريخ", "c++", "c#"]
     assert lexical_tokens("تاريخ geïndexeerd K2.6 MAX_KG") == ["تاريخ", "geïndexeerd", "k2.6", "max_kg"]
     assert query_identifiers("2026 K2.6 2026-03-19") == {"k2.6", "2026-03-19"}
     assert query_intent("متى صدر؟") == query_intent("Wanneer verscheen het?") == "temporal"

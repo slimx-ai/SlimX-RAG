@@ -1530,6 +1530,18 @@ def reset_index_endpoint(
     )
 
 
+def _require_matching_build(receipt: IndexBuildReceipt | None, signature: IndexSignature, populated: bool) -> None:
+    if receipt is None:
+        if populated:
+            raise HTTPException(status_code=409, detail="index_build_receipt_missing_reindex_required")
+        return
+    if (
+        receipt.index_signature.index_instance_id != signature.index_instance_id
+        or receipt.index_signature.compatibility_fingerprint != signature.compatibility_fingerprint
+    ):
+        raise HTTPException(status_code=409, detail="index_signature_mismatch_reindex_required")
+
+
 def _hybrid_retrieve_response(payload: QuestionRequest, embed_settings: EmbedSettings) -> dict[str, Any]:
     """Run multi-stage hybrid retrieval and shape the rich, inspectable response."""
     started = time.perf_counter()
@@ -1587,14 +1599,29 @@ def _hybrid_retrieve_response(payload: QuestionRequest, embed_settings: EmbedSet
         # Eviction cannot revoke a backend reference held across embedding. Acquire
         # only here, so both BM25 and dense search see the same committed corpus.
         backend = _current_backend()
+        # A caller may skip /ready. Do not query an old build during cutover.
+        if len(backend) or backend.state.docs:
+            if backend.dim and len(qvec) != backend.dim:
+                raise HTTPException(status_code=503, detail={"code": "embedding_dim_mismatch"})
+            active = _index_signature_contract(
+                index_settings=index_settings,
+                embed_settings=embed_settings,
+                embedding_dimension=len(qvec),
+                index_instance_id=lease.instance_id,
+                structured_token_counter=embedder.token_counter(),
+                index_schema_version=backend.state.version,
+            )
+            _require_matching_build(load_index_build_receipt(_index_build_receipt_path()), active, True)
         lexical = _current_lexical(backend) if settings.enable_lexical else None
-        eligible: set[str] = set()
+        scoped = bool(scope_ws or scope_docs)
+        eligible = (
+            {cid for cid, _, md in backend.iter_chunks() if in_scope(md)} if scoped and lexical is not None else set()
+        )
 
         def dense_search(_q: str, k: int) -> list[tuple[str, float]]:
             if scope_ws or scope_docs:
                 raw = backend.query(qvec, top_k=len(backend) or k)
                 raw = [r for r in raw if in_scope(r.metadata or {})]
-                eligible.update(r.chunk_id for r in raw)
             else:
                 raw = backend.query(qvec, top_k=k)
             return [(r.chunk_id, float(r.score)) for r in raw[:k]]
@@ -1612,7 +1639,6 @@ def _hybrid_retrieve_response(payload: QuestionRequest, embed_settings: EmbedSet
             record_cache[cid] = rec
             return rec
 
-        scoped = bool(scope_ws or scope_docs)
         retriever = HybridRetriever(
             dense_search=dense_search,
             get_record=get_record,
@@ -2020,13 +2046,7 @@ def _publish_document(
             file_chunk_settings=structured_chunk_settings,
             index_schema_version=idx.state.version,
         )
-        if previous_receipt is None and (len(idx) > 0 or bool(idx.state.docs)):
-            raise HTTPException(status_code=409, detail="index_build_receipt_missing_reindex_required")
-        if previous_receipt is not None and (
-            previous_receipt.index_signature.index_instance_id != lease.instance_id
-            or previous_receipt.index_signature.compatibility_fingerprint != signature.compatibility_fingerprint
-        ):
-            raise HTTPException(status_code=409, detail="index_signature_mismatch_reindex_required")
+        _require_matching_build(previous_receipt, signature, bool(len(idx) or idx.state.docs))
 
         parser_pipeline: dict[str, object] = {"name": parsed.parser_name, "version": parsed.parser_version}
         if ingest_mode == "file":

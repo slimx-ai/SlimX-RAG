@@ -253,6 +253,9 @@ def _chunk_parent(
         # model window for the actual passage.
         limit = hard_cap // 3
         if counter.count(prefix) > limit:
+            lines = prefix.splitlines()
+            per_line = max(1, limit // len(lines))
+            prefix = "\n".join(line[: _fit(line, counter, per_line)] for line in lines)
             return prefix[: _fit(prefix, counter, limit)].rstrip()
         return prefix
 
@@ -265,8 +268,8 @@ def _chunk_parent(
         if el.element_type == ElementType.FIELD and el.metadata.get("label"):
             candidate_sections.add(str(el.metadata["label"]))
     max_prefix_tokens = max(counter.count(prefix_for(s)) for s in candidate_sections) if use_prefix else 0
-    whole_parent_budget = max(8, hard_cap - base_prefix_tokens)
-    content_budget = max(8, hard_cap - max_prefix_tokens)
+    whole_parent_budget = max(8, hard_cap - base_prefix_tokens - 2)
+    content_budget = max(8, hard_cap - max_prefix_tokens - 2)
     effective_target = min(settings.target_tokens, content_budget)
 
     chunks: list[RetrievalChunk] = []
