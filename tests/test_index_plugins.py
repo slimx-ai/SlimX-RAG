@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import numpy as np
 import pytest
 
 from slimx_rag.embed import EmbeddedChunk
@@ -78,6 +79,18 @@ def test_local_query_orders_equal_scores_by_chunk_id(tmp_path):
     ])
 
     assert [r.chunk_id for r in idx.query([1.0, 0.0], top_k=3)] == ["c1", "c2", "c3"]
+
+
+def test_excluded_addition_cannot_break_dense_ties(tmp_path):
+    idx = make_index_backend(tmp_path / "index.jsonl")
+    gen = np.random.default_rng(12)
+    query, vector = gen.normal(size=16).tolist(), gen.normal(size=16).tolist()
+    ids = [f"{i:05d}" for i in range(4097)]
+    idx.upsert(EmbeddedChunk(cid, vector, "equal", {}) for cid in ids)
+    before = idx.query_subset(query, ids, top_k=3)
+    idx.upsert([EmbeddedChunk("unrelated", vector, "excluded", {})])
+    assert idx.query_subset(query, ids, top_k=3) == before
+    assert [r.chunk_id for r in before] == ids[:3]
 
 
 def test_local_query_ranks_by_cosine_and_survives_mutation(tmp_path):

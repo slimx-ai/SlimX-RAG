@@ -906,25 +906,31 @@ def _storage_full(exc: OSError) -> bool:
 
 
 class _StorageFull(HTTPException):
+    code = "index_storage_full"
+    action = "Free disk space or inodes on the index and state volumes, check quotas, then retry."
+
     def __init__(self) -> None:
         super().__init__(
             status_code=503,
             detail={
-                "code": "index_storage_full",
+                "code": self.code,
                 "retryable": False,
-                "owner_action": "Free disk space or inodes on the index and state volumes, check quotas, then retry.",
+                "owner_action": self.action,
             },
         )
 
 
 class _PublicationIncomplete(HTTPException):
+    code = "index_publication_incomplete"
+    action = "Restore free space and volume access, then check /ready before retrying."
+
     def __init__(self) -> None:
         super().__init__(
             status_code=503,
             detail={
-                "code": "index_publication_incomplete",
+                "code": self.code,
                 "retryable": True,
-                "owner_action": "Restore free space and volume access, then check /ready before retrying.",
+                "owner_action": self.action,
             },
         )
 
@@ -1048,7 +1054,7 @@ def ready(authorization: str | None = Header(default=None)) -> JSONResponse:
         out_dir.mkdir(parents=True, exist_ok=True)
     except OSError as exc:
         if _storage_full(exc):
-            return not_ready("index_storage_full", owner_action=_StorageFull().detail["owner_action"])
+            return not_ready(_StorageFull.code, owner_action=_StorageFull.action)
         return not_ready("index_dir_unwritable", detail=type(exc).__name__)
     if not os.access(out_dir, os.W_OK):
         return not_ready("index_dir_unwritable")
@@ -1168,7 +1174,7 @@ def ready(authorization: str | None = Header(default=None)) -> JSONResponse:
                 },
             )
     except (_PublicationIncomplete, _StorageFull) as exc:
-        return not_ready(exc.detail["code"], owner_action=exc.detail["owner_action"])
+        return not_ready(exc.code, owner_action=exc.action)
     except TimeoutError as exc:
         return not_ready("index_instance_id_unavailable", detail=type(exc).__name__)
     except Exception as exc:  # noqa: BLE001 — readiness surfaces a reason, never raises
@@ -1632,8 +1638,8 @@ def _hybrid_retrieve_response(payload: QuestionRequest, embed_settings: EmbedSet
         lexical = None
         if settings.enable_lexical:
             # Small scopes are cheaper to tokenize directly than rebuilding the
-            # entire sidecar after each publication. Large scopes reuse term counts.
-            if eligible is not None and len(eligible) <= 1024:
+            # a large sidecar after publication. Reuse it for small indexes or broad scopes.
+            if eligible is not None and len(eligible) <= 1024 < len(backend):
                 lexical = Bm25Index().build(eligible.items())
             else:
                 lexical = _current_lexical(backend)

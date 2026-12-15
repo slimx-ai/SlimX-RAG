@@ -203,7 +203,9 @@ class LocalJsonlIndexBackend(IndexBackend):
         if qn <= 0.0:
             return np.zeros(len(matrix), dtype=np.float64)
         denom = norms * qn
-        dots = matrix @ q
+        # BLAS may round a tail row differently when an excluded insertion
+        # changes the block shape. Identical vectors must remain exact ties.
+        dots = np.einsum("ij,j->i", matrix, q, optimize=False)
         return np.divide(dots, denom, out=np.zeros_like(dots), where=denom > 0.0)
 
     def _rank(self, ids: list[str], scores: np.ndarray, k: int) -> list[SearchResult]:
