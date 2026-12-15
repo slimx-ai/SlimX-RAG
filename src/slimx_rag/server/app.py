@@ -41,6 +41,7 @@ from slimx_rag.index import (
     write_index_build_receipt,
 )
 from slimx_rag.index.publication import LocalPublication, deletion_record, is_deleted
+from slimx_rag.index.signature import deletion_directory
 from slimx_rag.index.types import SearchResult
 from slimx_rag.retrieval import (
     Bm25Index,
@@ -864,7 +865,13 @@ def _index_token(path: Path) -> tuple[object, ...]:
 
 def _cache_key() -> tuple[object, ...]:
     settings = _index_settings()
-    return (_index_token(_index_path()), settings.backend, repr(settings.backend_config), _index_token(_state_path()))
+    return (
+        _index_token(_index_path()),
+        settings.backend,
+        repr(settings.backend_config),
+        _index_token(_state_path()),
+        _index_token(deletion_directory(_index_path())) if settings.backend == "local" else None,
+    )
 
 
 def _current_backend() -> IndexBackend:

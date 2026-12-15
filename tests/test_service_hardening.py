@@ -856,3 +856,24 @@ def test_delete_commit_failure_and_cli_rebuild(client, tmp_path, monkeypatch, ca
     file.rename(kb / "w" / "fresh.md")
     assert main(args) == 0
     assert _index(client, "w", "a.md", "Retry").json()["detail"]["code"] == "document_deleted"
+
+
+@pytest.mark.parametrize("restore", ["index", "state", "ledger"])
+def test_retired_identity_blocks_mixed_restore(client: TestClient, restore: str):
+    assert _index(client, "w", "a", "Retired quokka").status_code == 200
+    assert _index(client, "w", "b", "Live quokka").status_code == 200
+    index, state = server._index_path(), server._state_path()
+    snapshots = {"index": (index, index.read_bytes()), "state": (state, state.read_bytes())}
+    if restore == "ledger":
+        # Importing a newer retirement into an already warm generation must invalidate it.
+        assert client.delete("/api/documents/absent?workspace_id=w").status_code == 200
+        assert ("w", "a") in _retrieve(client, "quokka", workspace_id="w")
+        (index.parent / ".slimx-deleted" / server.path_id("w/a")).touch()
+    else:
+        assert client.delete("/api/documents/a?workspace_id=w").status_code == 200
+        path, data = snapshots[restore]
+        path.write_bytes(data)
+        server._reset_index_cache()
+    assert client.get("/ready").status_code == 503
+    assert client.post("/api/retrieve", json=_QUERY).status_code == 503
+    assert client.get("/api/documents/a/chunks?workspace_id=w").status_code == 503

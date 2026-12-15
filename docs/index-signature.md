@@ -185,7 +185,9 @@ For a legacy marker, finish recovery on the originating engine before upgrading.
 A successful local JSONL DELETE returns `deletion_fenced: true`, the workspace and
 document IDs and a nonnegative chunk count. Even zero chunks retires the identity.
 An empty file named by the existing path digest in `.slimx-deleted/` participates in
-the same commit. Live replacement remains supported. Both ingest endpoints return
+the same commit. On reload, a malformed ledger or a retired ID in state or chunks
+blocks service. Restore all files together. This cannot detect a deletion omitted from
+both the ledger and the snapshot. Live replacement remains supported. Both ingest endpoints return
 terminal 409 `document_deleted` for retired IDs. Use a new document ID to recreate.
 
 Keep that directory with the index volume across restarts, resets and CLI rebuilds.

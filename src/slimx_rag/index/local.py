@@ -13,7 +13,7 @@ from slimx_rag.settings import IndexSettings
 from slimx_rag.utils.commons import _atomic_write_lines
 
 from .base import IndexBackend
-from .publication import LocalPublication
+from .publication import LocalPublication, retired_ids
 from .types import IndexState, SearchResult
 
 
@@ -75,9 +75,12 @@ class LocalJsonlIndexBackend(IndexBackend):
         self._items.clear()
         self._dim = None
         self._dirty = True
+        # A restore can mix a pre-delete snapshot with a newer retirement ledger.
+        retired = retired_ids(self.index_path)
+        self.state = IndexState.load(self.state_path)
+        if not retired.isdisjoint(self.state.docs):
+            raise RuntimeError("Corrupt index state: retired document present")
         if not self.index_path.exists():
-            # still load state if present
-            self.state = IndexState.load(self.state_path)
             return
 
         with self.index_path.open("r", encoding="utf-8") as f:
@@ -90,6 +93,8 @@ class LocalJsonlIndexBackend(IndexBackend):
                 vec = [float(x) for x in (rec.get("vector") or [])]
                 txt = str(rec.get("text") or "")
                 md = dict(rec.get("metadata") or {})
+                if retired and md.get("doc_id") in retired:
+                    raise RuntimeError("Corrupt index state: retired chunk present")
                 if not cid:
                     continue
 
@@ -100,9 +105,6 @@ class LocalJsonlIndexBackend(IndexBackend):
 
                 n = _norm(vec)
                 self._items[cid] = (vec, n, txt, md)
-
-        # state is loaded in __init__, but reload if file exists and changed
-        self.state = IndexState.load(self.state_path)
 
     def save(self) -> None:
         # deterministic order for reproducible builds
