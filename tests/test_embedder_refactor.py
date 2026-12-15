@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import sys
 import types
+from concurrent.futures import ThreadPoolExecutor
+from threading import Event
 
 import pytest
 from langchain_core.documents import Document
@@ -105,6 +107,41 @@ def test_encode_query_document_preferred_when_available(monkeypatch: pytest.Monk
     emb = make_embedder(EmbedSettings(provider="hf", hf_model="m"))
     assert emb.embed_documents(["d"]) == [[2.0]]  # encode_document path
     assert emb.embed_query("q") == [3.0]  # encode_query path
+
+
+def test_query_during_chunk_count_uses_the_same_tokenizer_safely(monkeypatch: pytest.MonkeyPatch) -> None:
+    counting, release, querying = Event(), Event(), Event()
+
+    class BusyTokenizer(_FakeTokenizer):
+        def encode(self, text: str, **kwargs: object) -> list[str]:
+            if text == "document":
+                counting.set()
+                release.wait(5)
+            elif counting.is_set() and not release.is_set():
+                raise RuntimeError("Already borrowed")
+            return text.split()
+
+    class Model(_FakeST):
+        def __init__(self, *args, **kwargs):
+            self.tokenizer = BusyTokenizer()
+
+        def encode(self, texts, **kwargs):
+            querying.set()
+            return [[float(len(self.tokenizer.encode(text)))] for text in texts]
+
+    _install(monkeypatch, Model)
+    model = get_cached_embedder(EmbedSettings(provider="hf", hf_model="m"))
+    counter = model.token_counter()
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        count = pool.submit(counter.count, "document")
+        try:
+            assert counting.wait(5)
+            query = pool.submit(model.embed_query, "two words")
+            querying.wait(0.25)
+        finally:
+            release.set()
+        assert query.result() == [2.0]
+        assert count.result() == 1
 
 
 def test_token_counter_uses_embedding_tokenizer(monkeypatch: pytest.MonkeyPatch) -> None:

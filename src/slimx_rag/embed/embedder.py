@@ -22,6 +22,7 @@ from abc import ABC, abstractmethod
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from functools import cached_property
+from threading import RLock
 
 from langchain_core.documents import Document
 
@@ -109,13 +110,19 @@ class EmbeddingTokenCounter:
         max_tokens: int = 256,
         identity: str = "embedding-tokenizer:unknown",
         document_prefix: str = "",
+        lock: RLock | None = None,
     ) -> None:
+        self._lock = lock or RLock()
         self._tok = tokenizer
         self._document_prefix = document_prefix
         self.max_tokens = max_tokens
         self.identity = identity
 
     def count(self, text: str) -> int:
+        with self._lock:
+            return self._count(text)
+
+    def _count(self, text: str) -> int:
         text = self._document_prefix + (text or "")
         encode = getattr(self._tok, "encode", None)
         if callable(encode):
@@ -261,6 +268,9 @@ class HuggingFaceEmbedder(Embedder):
             self._model = SentenceTransformer(model, device=device, revision=revision)
         else:
             self._model = SentenceTransformer(model, device=device)
+        # Fast tokenizers change padding and truncation in place. Chunk counting
+        # and both SentenceTransformer encode paths borrow the same tokenizer.
+        self._tokenizer_lock = RLock()
         self._normalize = normalize_embeddings
         self._query_prefix = query_prefix
         self._document_prefix = document_prefix
@@ -293,34 +303,34 @@ class HuggingFaceEmbedder(Embedder):
     def revision(self) -> str | None:
         return self._revision
 
-    def _encode(self, texts: list[str]) -> list[list[float]]:
-        embs = self._model.encode(texts, normalize_embeddings=self._normalize, show_progress_bar=False)
+    def _encode(self, texts: list[str], method: str, prefix: str) -> list[list[float]]:
+        with self._tokenizer_lock:
+            encode = getattr(self._model, method, None)
+            if not callable(encode):
+                encode = self._model.encode
+                if prefix:
+                    texts = [prefix + text for text in texts]
+            embs = encode(texts, normalize_embeddings=self._normalize, show_progress_bar=False)
         return [[float(x) for x in row] for row in embs]
 
     def embed_texts(self, texts: list[str]) -> list[list[float]]:
         return self.embed_documents(texts)
 
     def embed_documents(self, texts: list[str]) -> list[list[float]]:
-        fn = getattr(self._model, "encode_document", None)
-        if callable(fn):
-            embs = fn(texts, normalize_embeddings=self._normalize, show_progress_bar=False)
-            return [[float(x) for x in row] for row in embs]
-        prepared = [self._document_prefix + t for t in texts] if self._document_prefix else texts
-        return self._encode(prepared)
+        return self._encode(texts, "encode_document", self._document_prefix)
 
     def embed_query(self, query: str) -> list[float]:
-        fn = getattr(self._model, "encode_query", None)
-        if callable(fn):
-            emb = fn([query], normalize_embeddings=self._normalize, show_progress_bar=False)[0]
-            return [float(x) for x in emb]
-        prepared = (self._query_prefix + query) if self._query_prefix else query
-        return self._encode([prepared])[0]
+        return self._encode([query], "encode_query", self._query_prefix)[0]
 
     def token_counter(self) -> TokenCounter:
         return self._counter
 
     @cached_property
     def _counter(self) -> TokenCounter:
+        with self._tokenizer_lock:
+            return self._build_counter()
+
+    def _build_counter(self) -> TokenCounter:
         # The model cache owns tokenizer lifetime. Hash its vocabulary once per load.
         tok = getattr(self._model, "tokenizer", None)
         if tok is not None:
@@ -342,6 +352,7 @@ class HuggingFaceEmbedder(Embedder):
                 prefix = next((prompts[k] for k in ("document", "passage", "corpus") if k in prompts), default)
             return EmbeddingTokenCounter(
                 tok,
+                lock=self._tokenizer_lock,
                 max_tokens=self.max_seq_length or 256,
                 document_prefix=prefix,
                 identity=(
