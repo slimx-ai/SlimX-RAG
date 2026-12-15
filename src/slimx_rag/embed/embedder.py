@@ -147,10 +147,16 @@ class EmbeddingTokenCounter:
             return len(text.split())
 
 
+class EmbeddingDeviceFault(RuntimeError):
+    """The loaded CUDA encoder cannot be safely used again."""
+
+
 class Embedder(ABC):
     """Provider-neutral embedder. Subclasses implement at least ``embed_texts``."""
 
     name: str = "embedder"
+    device: str | None = None
+    device_fault = False
 
     @abstractmethod
     def embed_texts(self, texts: list[str]) -> list[list[float]]:
@@ -163,6 +169,10 @@ class Embedder(ABC):
     def embed_query(self, query: str) -> list[float]:
         """Embed one query. Symmetric models reuse the document path."""
         return self.embed_documents([query])[0]
+
+    def embed_query_with_usage(self, query: str) -> tuple[list[float], dict[str, int | bool]]:
+        """Report token counts only when the embedding tokenizer is available."""
+        return self.embed_query(query), {}
 
     @property
     def dim(self) -> int | None:
@@ -271,6 +281,9 @@ class HuggingFaceEmbedder(Embedder):
         # Fast tokenizers change padding and truncation in place. Chunk counting
         # and both SentenceTransformer encode paths borrow the same tokenizer.
         self._tokenizer_lock = RLock()
+        observed = str(getattr(self._model, "device", ""))
+        if re.fullmatch(r"(cpu|cuda|mps)(:[0-9]+)?", observed):
+            self.device = observed
         self._normalize = normalize_embeddings
         self._query_prefix = query_prefix
         self._document_prefix = document_prefix
@@ -305,12 +318,20 @@ class HuggingFaceEmbedder(Embedder):
 
     def _encode(self, texts: list[str], method: str, prefix: str) -> list[list[float]]:
         with self._tokenizer_lock:
+            if self.device_fault:
+                raise EmbeddingDeviceFault("CUDA encoder held after a runtime failure")
             encode = getattr(self._model, method, None)
             if not callable(encode):
                 encode = self._model.encode
                 if prefix:
                     texts = [prefix + text for text in texts]
-            embs = encode(texts, normalize_embeddings=self._normalize, show_progress_bar=False)
+            try:
+                embs = encode(texts, normalize_embeddings=self._normalize, show_progress_bar=False)
+            except RuntimeError as exc:
+                if not (self.device or "").startswith("cuda"):
+                    raise
+                self.device_fault = True
+                raise EmbeddingDeviceFault("CUDA encoding failed, inspect the device before restart") from exc
         return [[float(x) for x in row] for row in embs]
 
     def embed_texts(self, texts: list[str]) -> list[list[float]]:
@@ -320,7 +341,42 @@ class HuggingFaceEmbedder(Embedder):
         return self._encode(texts, "encode_document", self._document_prefix)
 
     def embed_query(self, query: str) -> list[float]:
-        return self._encode([query], "encode_query", self._query_prefix)[0]
+        return self.embed_query_with_usage(query)[0]
+
+    def embed_query_with_usage(self, query: str) -> tuple[list[float], dict[str, int | bool]]:
+        # Preserve the question and its final qualification in one dense vector.
+        # Lexical retrieval and the answer model still receive the original text.
+        usage: dict[str, int | bool] = {}
+        limit = self.max_seq_length
+        tokenizer = getattr(self._model, "tokenizer", None)
+        if limit and tokenizer is not None:
+            prompts = getattr(self._model, "prompts", {}) or {}
+            default = prompts.get(getattr(self._model, "default_prompt_name", None), "")
+            prefix = default + self._query_prefix
+            if callable(getattr(self._model, "encode_query", None)):
+                prefix = prompts.get("query", default)
+            count = EmbeddingTokenCounter(tokenizer, lock=self._tokenizer_lock, document_prefix=prefix).count
+            original = used = count(query)
+            if original > limit:
+                lo, hi = 1, len(query) // 2
+                fitted = ""
+                while lo <= hi:
+                    keep = (lo + hi) // 2
+                    candidate = query[:keep].rstrip() + " … " + query[-keep:].lstrip()
+                    size = count(candidate)
+                    if size <= limit:
+                        fitted, used = candidate, size
+                        lo = keep + 1
+                    else:
+                        hi = keep - 1
+                if not fitted:
+                    raise ValueError("Query prefix and minimum query exceed the embedding window")
+                query = fitted
+            usage = {
+                "query_tokens": original, "query_token_limit": limit,
+                "query_tokens_used": used, "query_truncated": original > limit,
+            }
+        return self._encode([query], "encode_query", self._query_prefix)[0], usage
 
     def token_counter(self) -> TokenCounter:
         return self._counter
@@ -391,6 +447,7 @@ def make_embedder(settings: EmbedSettings) -> Embedder:
 # --- model cache -----------------------------------------------------------------------
 # Service mode reuses one loaded model across requests. The key includes everything that
 # changes the produced vectors, so switching any of them yields a distinct cached model.
+_EMBEDDER_CACHE_LOCK = RLock()
 _EMBEDDER_CACHE: dict[tuple[object, ...], Embedder] = {}
 
 
@@ -418,16 +475,18 @@ def get_cached_embedder(settings: EmbedSettings) -> Embedder:
     """
     settings.validate()
     key = _cache_key(settings)
-    embedder = _EMBEDDER_CACHE.get(key)
-    if embedder is None:
-        embedder = make_embedder(settings)
-        _EMBEDDER_CACHE[key] = embedder
-    return embedder
+    with _EMBEDDER_CACHE_LOCK:
+        embedder = _EMBEDDER_CACHE.get(key)
+        if embedder is None:
+            embedder = make_embedder(settings)
+            _EMBEDDER_CACHE[key] = embedder
+        return embedder
 
 
 def reset_embedder_cache() -> None:
     """Clear the embedder cache (tests / after a model switch)."""
-    _EMBEDDER_CACHE.clear()
+    with _EMBEDDER_CACHE_LOCK:
+        _EMBEDDER_CACHE.clear()
 
 
 def make_token_counter(settings: EmbedSettings) -> TokenCounter:
@@ -500,6 +559,8 @@ def embed_chunks(
                             metadata=md,
                         )
                     return
+                except EmbeddingDeviceFault:
+                    raise
                 except Exception as e:
                     last_err = e
                     if attempt < settings.retries - 1:

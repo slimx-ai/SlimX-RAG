@@ -605,7 +605,7 @@ def handle_query(args: argparse.Namespace) -> int:
     )
 
     emb = make_embedder(embed_settings)
-    qvec = emb.embed_texts([args.q])[0]
+    qvec = emb.embed_query(args.q)
 
     results = idx.query(list(map(float, qvec)), top_k=args.k)
     for r in results:

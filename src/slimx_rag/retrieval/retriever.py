@@ -5,7 +5,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
-from slimx_rag.embed import make_embedder
+from slimx_rag.embed import get_cached_embedder, make_embedder
 from slimx_rag.index import IndexBackend, make_index_backend
 from slimx_rag.index.types import SearchResult
 from slimx_rag.settings import EmbedSettings, IndexSettings
@@ -108,8 +108,8 @@ def retrieve(
             f"(backend-native filtering for remote backends is not yet implemented)."
         )
 
-    embedder = make_embedder(embed_settings)
-    qvec = embedder.embed_texts([question])[0]
+    embedder = get_cached_embedder(embed_settings) if backend is not None else make_embedder(embed_settings)
+    qvec, usage = embedder.embed_query_with_usage(question)
     k = top_k or index_settings.top_k
 
     if workspace_id or scope_docs:
@@ -127,6 +127,7 @@ def retrieve(
             "model": embed_settings.model,
             "hf_model": embed_settings.hf_model,
             "dim": embed_settings.dim,
+            **usage,
         },
         elapsed_ms=elapsed_ms,
     )
