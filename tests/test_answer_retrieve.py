@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
 from slimx_rag.answer import (
     answer,
     build_grounded_prompt,
@@ -40,6 +42,28 @@ def test_retrieve_returns_citation_metadata(tmp_path: Path):
     assert result.query == "SlimX"
     assert result.chunks[0].citation == "[docs/slimx.md:0]"
     assert result.elapsed_ms >= 0
+
+
+def test_retrieve_rejects_ambiguous_scope_and_cuts_only_after_filtering(tmp_path: Path):
+    path = tmp_path / "index.jsonl"
+    settings = IndexSettings(backend="local")
+    idx = make_index_backend(path, settings=settings)
+    idx.upsert([
+        EmbeddedChunk(cid, [1.0, 0.0], cid, {"workspace_id": ws, "document_id": doc})
+        for cid, ws, doc in [("a", "other", "d"), ("b", "mine", "e"), ("z", "mine", "d"), ("c", "mine", "d")]
+    ])
+
+    def search(ws, docs):
+        return retrieve(
+            "quota", index_path=path, backend=idx, workspace_id=ws, document_ids=docs, top_k=1,
+            embed_settings=EmbedSettings(provider="hash", dim=2), index_settings=settings,
+        ).chunks
+
+    for ws, docs in [(None, ["d"]), ("", None), ("mine", []), ("mine", [""])]:
+        with pytest.raises(ValueError):
+            search(ws, docs)
+    assert search("mine", ["absent"]) == []
+    assert [r.chunk_id for r in search("mine", ["d"])] == ["c"]
 
 
 def test_answer_fake_model_warns_when_missing_citation(tmp_path: Path):

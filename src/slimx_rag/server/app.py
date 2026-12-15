@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import dataclasses
+import errno
 import json
 import logging
 import os
@@ -50,6 +51,7 @@ from slimx_rag.retrieval import (
     ScopeNotSupportedError,
     retrieve,
 )
+from slimx_rag.retrieval.retriever import in_scope
 from slimx_rag.settings import (
     ChunkSettings,
     EmbedConfigError,
@@ -899,14 +901,36 @@ def _local_index() -> bool:
     return (_index_settings().backend or "local").lower().strip() == "local"
 
 
-class _PublicationIncomplete(HTTPException):
+def _storage_full(exc: OSError) -> bool:
+    return exc.errno in (errno.ENOSPC, getattr(errno, "EDQUOT", errno.ENOSPC))
+
+
+class _StorageFull(HTTPException):
+    code = "index_storage_full"
+    action = "Free disk space or inodes on the index and state volumes, check quotas, then retry."
+
     def __init__(self) -> None:
         super().__init__(
             status_code=503,
             detail={
-                "code": "index_publication_incomplete",
+                "code": self.code,
+                "retryable": False,
+                "owner_action": self.action,
+            },
+        )
+
+
+class _PublicationIncomplete(HTTPException):
+    code = "index_publication_incomplete"
+    action = "Restore free space and volume access, then check /ready before retrying."
+
+    def __init__(self) -> None:
+        super().__init__(
+            status_code=503,
+            detail={
+                "code": self.code,
                 "retryable": True,
-                "owner_action": "Restore access to the index and state volumes, then check /ready before retrying.",
+                "owner_action": self.action,
             },
         )
 
@@ -922,13 +946,18 @@ def _recover_publication(publication: LocalPublication, lease: IndexInstanceLeas
 @contextmanager
 def _locked_corpus(*, create: bool = False, query: bool = False) -> Iterator[IndexInstanceLease]:
     """Serialize recovery and all service access to the published files, including hot reads."""
-    with _index_lock, locked_index_instance(_index_instance_id_path(), create=False, sync_owner=not query) as lease:
-        if _local_index():
-            _recover_publication(LocalPublication(_index_path(), _state_path()), lease)
-        # A delete on a pristine volume may have been interrupted before first use.
-        if create and lease.instance_id is None:
-            lease.publish_new()
-        yield lease
+    try:
+        with _index_lock, locked_index_instance(_index_instance_id_path(), create=False, sync_owner=not query) as lease:
+            if _local_index():
+                _recover_publication(LocalPublication(_index_path(), _state_path()), lease)
+            # A delete on a pristine volume may have been interrupted before first use.
+            if create and lease.instance_id is None:
+                lease.publish_new()
+            yield lease
+    except OSError as exc:
+        if _storage_full(exc):
+            raise _StorageFull() from exc
+        raise
 
 
 def _check_live(lease: IndexInstanceLease, doc_id: str) -> None:
@@ -951,7 +980,7 @@ def _mutation(lease: IndexInstanceLease, *, retiring: str | None = None) -> Iter
             deletion_record(lease.deletions, retiring).touch(mode=0o600, exist_ok=False)
         _mark_index_written()
         if publication:
-            publication.finish()
+            publication.finish(retiring)
     except BaseException:
         _reset_index_cache()
         if publication:
@@ -1024,6 +1053,8 @@ def ready(authorization: str | None = Header(default=None)) -> JSONResponse:
     try:
         out_dir.mkdir(parents=True, exist_ok=True)
     except OSError as exc:
+        if _storage_full(exc):
+            return not_ready(_StorageFull.code, owner_action=_StorageFull.action)
         return not_ready("index_dir_unwritable", detail=type(exc).__name__)
     if not os.access(out_dir, os.W_OK):
         return not_ready("index_dir_unwritable")
@@ -1142,8 +1173,8 @@ def ready(authorization: str | None = Header(default=None)) -> JSONResponse:
                     "index_signature_source": ("persisted_build" if receipt is not None else "configured_partial"),
                 },
             )
-    except _PublicationIncomplete:
-        return not_ready("index_publication_incomplete")
+    except (_PublicationIncomplete, _StorageFull) as exc:
+        return not_ready(exc.code, owner_action=exc.action)
     except TimeoutError as exc:
         return not_ready("index_instance_id_unavailable", detail=type(exc).__name__)
     except Exception as exc:  # noqa: BLE001 — readiness surfaces a reason, never raises
@@ -1549,19 +1580,6 @@ def _hybrid_retrieve_response(payload: QuestionRequest, embed_settings: EmbedSet
     scope_ws = str(payload.workspace_id) if payload.workspace_id else None
     scope_docs = {str(d) for d in payload.document_ids} if payload.document_ids else None
 
-    def in_scope(md: dict[str, object]) -> bool:
-        # Missing or non-string metadata is out of scope: str(None) == "None" must never match
-        # a caller who sends the literal workspace_id "None".
-        if scope_ws is not None:
-            ws = md.get("workspace_id")
-            if not isinstance(ws, str) or ws != scope_ws:
-                return False
-        if scope_docs is not None:
-            doc = md.get("document_id")
-            if not isinstance(doc, str) or doc not in scope_docs:
-                return False
-        return True
-
     with _locked_corpus(query=True) as snapshot:
         index_settings = _index_settings()
         generation = snapshot.instance_id
@@ -1612,19 +1630,26 @@ def _hybrid_retrieve_response(payload: QuestionRequest, embed_settings: EmbedSet
                 index_schema_version=backend.state.version,
             )
             _require_matching_build(load_index_build_receipt(_index_build_receipt_path()), active, True)
-        lexical = _current_lexical(backend) if settings.enable_lexical else None
-        scoped = bool(scope_ws or scope_docs)
-        eligible = (
-            {cid for cid, _, md in backend.iter_chunks() if in_scope(md)} if scoped and lexical is not None else set()
-        )
+        # Re-evaluate the exact scope on this lease. Never carry membership across
+        # requests, and never rely on bookkept state to enumerate searchable rows.
+        eligible = None
+        if scope_ws or scope_docs:
+            eligible = {cid: text for cid, text, md in backend.iter_chunks() if in_scope(md, scope_ws, scope_docs)}
+        lexical = None
+        if settings.enable_lexical:
+            # Small scopes are cheaper to tokenize directly than rebuilding the
+            # a large sidecar after publication. Reuse it for small indexes or broad scopes.
+            if eligible is not None and len(eligible) <= 1024 < len(backend):
+                lexical = Bm25Index().build(eligible.items())
+            else:
+                lexical = _current_lexical(backend)
 
         def dense_search(_q: str, k: int) -> list[tuple[str, float]]:
-            if scope_ws or scope_docs:
-                raw = backend.query(qvec, top_k=len(backend) or k)
-                raw = [r for r in raw if in_scope(r.metadata or {})]
+            if eligible is not None:
+                raw = backend.query_subset(qvec, eligible, top_k=k)
             else:
                 raw = backend.query(qvec, top_k=k)
-            return [(r.chunk_id, float(r.score)) for r in raw[:k]]
+            return [(r.chunk_id, float(r.score)) for r in raw]
 
         def get_record(cid: str) -> ChunkRecord | None:
             if cid in record_cache:
@@ -1633,7 +1658,7 @@ def _hybrid_retrieve_response(payload: QuestionRequest, embed_settings: EmbedSet
             rec: ChunkRecord | None = None
             if found:
                 md = found[0].metadata or {}
-                if in_scope(md):  # scope enforced here: out-of-scope -> None -> dropped
+                if in_scope(md, scope_ws, scope_docs):
                     meta_cache[cid] = md
                     rec = _to_chunk_record(found[0])
             record_cache[cid] = rec
@@ -1644,7 +1669,7 @@ def _hybrid_retrieve_response(payload: QuestionRequest, embed_settings: EmbedSet
             get_record=get_record,
             lexical=lexical,
             # Spend the lexical budget on in-scope chunks only (and report in-scope counts).
-            lexical_filter=eligible.__contains__ if scoped else None,
+            lexical_filter=eligible.__contains__ if eligible is not None else None,
         )
         results, trace = retriever.retrieve(question, settings=settings)
 

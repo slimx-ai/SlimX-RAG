@@ -10,8 +10,10 @@ the catch-all parsers (RAG-AUD-009), structured failure codes instead of bare 50
 
 from __future__ import annotations
 
+import errno
 import importlib
 import json
+import os
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -125,6 +127,107 @@ def test_failed_publication_preserves_committed_files(client: TestClient, monkey
     assert _texts(client) == ([] if stage == "forget" else ["New quokka"])
     assert _retrieve(client, "quokka", workspace_id="w", document_ids=["b"]) == [("w", "b")]
     assert client.get("/ready").status_code == 200
+
+
+@pytest.mark.parametrize("stage", ["lock", "file"])
+def test_storage_full_preserves_index(client, monkeypatch, stage):
+    def full(*args, **kwargs):
+        raise OSError(errno.ENOSPC, "private path")
+
+    assert _index(client, "w", "a", "Original pelican").status_code == 200
+    with monkeypatch.context() as fault:
+        if stage == "lock":
+            fault.setattr(server, "locked_index_instance", full)
+        else:
+            fault.setattr(local, "_atomic_write_lines", full)
+        result = _index(client, "w", "a", "New quokka")
+        assert result.status_code == 503
+        detail = result.json()["detail"]
+        assert detail["code"] == "index_storage_full"
+        assert "space" in detail["owner_action"] and "private path" not in result.text
+        if stage == "lock":
+            assert client.get("/ready").json()["reason"] == detail["code"]
+    assert _texts(client) == ["Original pelican"]
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX publication barriers")
+def test_failed_flush_rolls_back_delete(client, monkeypatch):
+    assert _index(client, "w", "a", "Original pelican").status_code == 200
+    root = server._index_path().parent
+    original = os.fsync
+
+    def flush(fd):
+        records = list((root / ".slimx-deleted").glob("*"))
+        if records and os.path.samestat(records[0].stat(), os.fstat(fd)):
+            raise OSError(errno.EIO, "retirement not durable")
+        original(fd)
+
+    with monkeypatch.context() as fault:
+        fault.setattr(os, "fsync", flush)
+        assert client.delete("/api/documents/a?workspace_id=w").status_code == 503
+    server._reset_index_cache()
+    assert _texts(client) == ["Original pelican"]
+    assert _index(client, "w", "a", "Replacement").status_code == 200
+
+
+@pytest.mark.parametrize("redirect", ["symlink", "replacement"])
+def test_recovery_rejects_replaced_state_parent(tmp_path, redirect):
+    from slimx_rag.index.publication import LocalPublication
+
+    directory = tmp_path / "state"
+    directory.mkdir()
+    state = directory / "state.json"
+    state.write_text("original")
+    index = tmp_path / "index.jsonl"
+    pub = LocalPublication(index, state)
+    pub.prepare(None)
+    index.write_text("pending")
+    old = directory.rename(tmp_path / "old")
+    if redirect == "symlink":
+        target = tmp_path / "unrelated"
+        target.mkdir()
+        try:
+            directory.symlink_to(target, target_is_directory=True)
+        except OSError:
+            pytest.skip("fixture requires symbolic links")
+    else:
+        directory.mkdir()
+    state.write_text("unrelated")
+    with pytest.raises(ValueError):
+        LocalPublication(index, state).recover(None)
+    assert pub.has_pending() and index.read_text() == "pending" and state.read_text() == "unrelated"
+    directory.rename(tmp_path / "other")
+    old.rename(directory)
+    assert pub.recover(None) and not index.exists() and state.read_text() == "original"
+
+
+def test_recovery_rejects_redirected_backup(client):
+    from slimx_rag.index.publication import LocalPublication
+
+    result = _index(client, "w", "a", "Original pelican")
+    pub = LocalPublication(server._index_path(), server._state_path())
+    pub.prepare(result.json()["index_signature"]["index_instance_id"])
+    backup = pub.directory / "0.undo"
+    original = backup.rename(backup.with_suffix(".original"))
+    try:
+        backup.symlink_to(original)
+    except OSError:
+        pytest.skip("fixture requires symbolic links")
+    assert client.get("/ready").status_code == 503
+    assert pub.pending.is_file() and original.is_file()
+    backup.unlink()
+    original.rename(backup)
+    assert client.get("/ready").status_code == 200
+    assert _texts(client) == ["Original pelican"]
+
+    assert client.delete("/api/documents/a?workspace_id=w").status_code == 200
+    ledger = server._index_path().parent / ".slimx-deleted"
+    saved = ledger.rename(ledger.with_suffix(".saved"))
+    ledger.symlink_to(saved, target_is_directory=True)
+    assert client.get("/ready").status_code == 503
+    ledger.unlink()
+    saved.rename(ledger)
+    assert _index(client, "w", "a", "Retired").status_code == 409
 
 
 def test_cleanup_failure_blocks_only_writes(client: TestClient, monkeypatch, caplog):

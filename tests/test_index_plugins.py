@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import numpy as np
+import pytest
+
 from slimx_rag.embed import EmbeddedChunk
 from slimx_rag.index import make_index_backend
 from slimx_rag.settings import EmbedSettings, IndexSettings
@@ -78,6 +81,18 @@ def test_local_query_orders_equal_scores_by_chunk_id(tmp_path):
     assert [r.chunk_id for r in idx.query([1.0, 0.0], top_k=3)] == ["c1", "c2", "c3"]
 
 
+def test_excluded_addition_cannot_break_dense_ties(tmp_path):
+    idx = make_index_backend(tmp_path / "index.jsonl")
+    gen = np.random.default_rng(12)
+    query, vector = gen.normal(size=16).tolist(), gen.normal(size=16).tolist()
+    ids = [f"{i:05d}" for i in range(4097)]
+    idx.upsert(EmbeddedChunk(cid, vector, "equal", {}) for cid in ids)
+    before = idx.query_subset(query, ids, top_k=3)
+    idx.upsert([EmbeddedChunk("unrelated", vector, "excluded", {})])
+    assert idx.query_subset(query, ids, top_k=3) == before
+    assert [r.chunk_id for r in before] == ids[:3]
+
+
 def test_local_query_ranks_by_cosine_and_survives_mutation(tmp_path):
     """The vectorized (numpy) query must rank by cosine similarity and stay correct
     after upsert/delete invalidate the cached matrix."""
@@ -103,6 +118,23 @@ def test_local_query_ranks_by_cosine_and_survives_mutation(tmp_path):
     top = idx.query([1.0, 0.0], top_k=3)
     assert top[0].chunk_id == "exact"
     assert "near" not in {r.chunk_id for r in top}
+
+    # A rejected batch may already have changed the backend. Never combine its
+    # replacement text with a score from the superseded vector.
+    with pytest.raises(RuntimeError, match="Vector dim mismatch"):
+        idx.upsert([
+            EmbeddedChunk("exact", [0.0, 1.0], "replacement", {}),
+            EmbeddedChunk("invalid", [1.0], "invalid", {}),
+        ], skip_existing=False)
+    assert idx.query([1.0, 0.0], top_k=1)[0].chunk_id == "mid"
+
+    def interrupted():
+        yield "mid"
+        raise OSError("read failed")
+
+    with pytest.raises(OSError, match="read failed"):
+        idx.delete(interrupted())
+    assert [r.chunk_id for r in idx.query([1.0, 0.0])] == ["exact", "far"]
 
 
 def test_index_backend_local_roundtrip_and_query(tmp_path):

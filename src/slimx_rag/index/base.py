@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from collections.abc import Iterable
+from collections.abc import Collection, Iterable
 from pathlib import Path
 
 from slimx_rag.embed import EmbeddedChunk
@@ -30,11 +30,8 @@ class IndexBackend(ABC):
     The pipeline (CLI + future library users) should depend only on this interface.
     """
 
-    # Whether retrieval-time metadata scoping (workspace_id/document_ids) can be served by
-    # over-fetching the whole index and filtering in Python. Only safe for backends that
-    # hold every vector in memory and report len() accurately (the local backend).
-    # Remote/ANN backends must push the filter down natively before enabling this; until
-    # then, retrieve() raises rather than silently returning under-filled results.
+    # Requires complete in-memory enumeration and exact query_subset results.
+    # Remote/ANN adapters must implement native filtering before enabling scoped retrieval.
     supports_inmemory_scope_filter: bool = False
 
     def __init__(
@@ -98,6 +95,15 @@ class IndexBackend(ABC):
     @abstractmethod
     def query(self, query_vector: list[float], *, top_k: int | None = None) -> list[SearchResult]:
         """Return top-k most similar chunks."""
+
+    def query_subset(
+        self, query_vector: list[float], chunk_ids: Collection[str], *, top_k: int
+    ) -> list[SearchResult]:
+        """Exact search on an enumerable backend. Backends may avoid scoring excluded vectors."""
+        if not self.supports_inmemory_scope_filter:
+            raise NotImplementedError("This backend cannot search a subset")
+        ranked = self.query(query_vector, top_k=len(self) or top_k)
+        return [r for r in ranked if r.chunk_id in chunk_ids][:top_k]
 
     def set_embed_config(self, embed: EmbedSettings, *, dimension: int | None = None) -> None:
         """Persist embedding configuration used to produce vectors.

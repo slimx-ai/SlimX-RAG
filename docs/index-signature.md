@@ -151,16 +151,28 @@ the receipt unchanged.
 
 Before mutation the service pins the previous JSONL, state and receipt in
 `.slimx-publication/` beside the index using hard links where possible and copies
-otherwise. The atomic `.slimx-publication.json` marker records the instance, paths and
-which files existed. Removing it commits the operation. A lost response can follow
+otherwise. The atomic `.slimx-publication.json` marker records the instance, paths,
+parent identities (resolved path, inode and filesystem ID where available) and which
+files existed. Removing it commits the operation. A lost response can follow
 a successful commit. Inspect the document or repeat the same request to reconcile.
+
+On POSIX filesystems, the service flushes undo files and the marker before mutation,
+then flushes changed files, deletion records and directories before acknowledging
+commit. Keep the original paths and regular files. Do not redirect recovery artifacts
+with symlinks. The filesystem and storage device must honor file and directory fsync.
+Precreate parent directories on their intended mounts. First-use creation does not
+flush the entire chain of ancestor directories. This ordering does not establish
+hardware power-loss safety. For HTTP 503
+`index_storage_full`, restore free blocks, inodes or quota and retry. Keep the ledger.
 
 After an interruption the next service corpus access, including `/ready`, restores the
 previous files before use. If restoration fails, access returns 503 with
 `index_publication_incomplete`. Preserve both recovery artifacts, restore the original
 mounts, paths, permissions and free space, then retry `/ready`. Config inspection and
 standalone loaders cannot perform recovery. Drain writers and complete recovery
-before switching tools. Older versions ignore the marker.
+before switching tools or upgrading. A relocated or replaced directory, changed
+filesystem identity or legacy marker without parent identities blocks recovery.
+For a legacy marker, finish recovery on the originating engine before upgrading.
 
 A successful local JSONL DELETE returns `deletion_fenced: true`, the workspace and
 document IDs and a nonnegative chunk count. Even zero chunks retires the identity.

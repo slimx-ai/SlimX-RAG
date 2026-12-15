@@ -14,10 +14,17 @@ from slimx_rag.settings import EmbedSettings, IndexSettings
 class ScopeNotSupportedError(ValueError):
     """Raised when workspace/document scoping is requested on a backend that cannot serve it.
 
-    Scoping is applied by over-fetching the whole index and filtering chunk metadata in
-    Python, which is only correct for in-memory backends that report len() accurately
-    (the local backend). Remote/ANN backends must push the filter down natively first.
+    Remote/ANN backends must push the filter down natively first.
     """
+
+
+def in_scope(md: dict[str, object], workspace: str | None, documents: set[str] | None) -> bool:
+    # Missing or non-string metadata must never match literal IDs like "None".
+    ws = md.get("workspace_id")
+    doc = md.get("document_id")
+    return (workspace is None or (isinstance(ws, str) and ws == workspace)) and (
+        documents is None or (isinstance(doc, str) and doc in documents)
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -75,6 +82,15 @@ def retrieve(
     document_ids: list[str] | None = None,
     backend: IndexBackend | None = None,
 ) -> RetrievalResult:
+    if workspace_id is not None and (not isinstance(workspace_id, str) or not workspace_id.strip()):
+        raise ValueError("workspace_id must be a non-empty string")
+    if document_ids is not None:
+        if not workspace_id:
+            raise ValueError("document_ids requires workspace_id")
+        if not isinstance(document_ids, list) or not document_ids or any(
+            not isinstance(doc, str) or not doc.strip() for doc in document_ids
+        ):
+            raise ValueError("document_ids must contain non-empty strings")
     started = time.perf_counter()
     # A caller (e.g. the server) may pass a pre-loaded backend to avoid re-reading the
     # index from disk on every request; otherwise construct + load one as before.
@@ -84,9 +100,8 @@ def retrieve(
         idx = make_index_backend(index_path, settings=index_settings, state_path=state_path)
         idx.load()
 
-    scope_ws = str(workspace_id) if workspace_id else None
-    scope_docs = {str(d) for d in document_ids} if document_ids else None
-    if (scope_ws or scope_docs) and not getattr(idx, "supports_inmemory_scope_filter", False):
+    scope_docs = set(document_ids) if document_ids else None
+    if (workspace_id or scope_docs) and not getattr(idx, "supports_inmemory_scope_filter", False):
         raise ScopeNotSupportedError(
             f"workspace_id/document_ids scoping is not supported by the "
             f"{index_settings.backend!r} backend; use the 'local' backend "
@@ -97,27 +112,9 @@ def retrieve(
     qvec = embedder.embed_texts([question])[0]
     k = top_k or index_settings.top_k
 
-    if scope_ws or scope_docs:
-        # Scope to one workspace (and optionally specific documents) by filtering chunk
-        # metadata. Over-fetch the whole index so the post-filter is exact; this is safe
-        # only because the guard above restricts scoping to backends that report len()
-        # accurately (supports_inmemory_scope_filter).
-        fetch_k = len(idx) or k
-        candidates = idx.query(list(map(float, qvec)), top_k=fetch_k)
-
-        def _in_scope(md: dict[str, object]) -> bool:
-            # Missing or non-string metadata is out of scope (str(None) must never match "None").
-            if scope_ws is not None:
-                ws = md.get("workspace_id")
-                if not isinstance(ws, str) or ws != scope_ws:
-                    return False
-            if scope_docs is not None:
-                doc = md.get("document_id")
-                if not isinstance(doc, str) or doc not in scope_docs:
-                    return False
-            return True
-
-        raw_results = [r for r in candidates if _in_scope(r.metadata or {})][:k]
+    if workspace_id or scope_docs:
+        eligible = [cid for cid, _, md in idx.iter_chunks() if in_scope(md, workspace_id, scope_docs)]
+        raw_results = idx.query_subset(list(map(float, qvec)), eligible, top_k=k)
     else:
         raw_results = idx.query(list(map(float, qvec)), top_k=k)
     chunks = [RetrievedChunk.from_search_result(result) for result in raw_results]

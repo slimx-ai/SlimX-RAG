@@ -514,7 +514,8 @@ def _read_index_instance_id(path: Path) -> str | None:
     if not existing:
         raise RuntimeError(f"Empty index instance id in {path}")
     if existing.endswith(_DELETION_FORMAT):
-        if not deletion_directory(path).is_dir():
+        directory = deletion_directory(path)
+        if directory.is_symlink() or not directory.is_dir():
             raise RuntimeError("Missing document deletion records")
         existing = existing.removesuffix(_DELETION_FORMAT)
     suffix = existing.removeprefix(_INDEX_INSTANCE_ID_PREFIX)
