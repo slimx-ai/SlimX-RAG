@@ -76,10 +76,10 @@ A different fingerprint means the document must be reindexed. A missing signatur
 older server or document record is unknown compatibility and should also be treated as
 needing reindex, not as compatible.
 
-The version 2 DOCX parser includes referenced Word footnotes alongside their
-paragraph or table cell. It skips references and note text hidden by direct
-`w:vanish` formatting. It does not resolve inherited styles or redact hidden
-text in the document body. The parser registry fingerprint changes for every corpus,
+DOCX parser v3 reads visible paragraph, cell and footnote runs through hyperlinks and
+content controls, including inherited paragraph and character `w:vanish` formatting.
+It skips deleted revisions and nested text boxes. This is text extraction, not a
+redaction guarantee or a Word layout renderer. The parser registry fingerprint changes for every corpus,
 including those without DOCX files. Drain writes and rebuild on a separate volume
 from current, authorized originals before switching. Keep the prior engine and
 paired volume for rollback. Reconcile all intervening deletions before reactivation.
@@ -185,7 +185,9 @@ For a legacy marker, finish recovery on the originating engine before upgrading.
 A successful local JSONL DELETE returns `deletion_fenced: true`, the workspace and
 document IDs and a nonnegative chunk count. Even zero chunks retires the identity.
 An empty file named by the existing path digest in `.slimx-deleted/` participates in
-the same commit. Live replacement remains supported. Both ingest endpoints return
+the same commit. On reload, a malformed ledger or a retired ID in state or chunks
+blocks service. Restore all files together. This cannot detect a deletion omitted from
+both the ledger and the snapshot. Live replacement remains supported. Both ingest endpoints return
 terminal 409 `document_deleted` for retired IDs. Use a new document ID to recreate.
 
 Keep that directory with the index volume across restarts, resets and CLI rebuilds.

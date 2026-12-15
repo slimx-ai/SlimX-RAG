@@ -513,11 +513,15 @@ def _read_index_instance_id(path: Path) -> str | None:
         return None
     if not existing:
         raise RuntimeError(f"Empty index instance id in {path}")
+    directory = deletion_directory(path)
     if existing.endswith(_DELETION_FORMAT):
-        directory = deletion_directory(path)
         if directory.is_symlink() or not directory.is_dir():
             raise RuntimeError("Missing document deletion records")
         existing = existing.removesuffix(_DELETION_FORMAT)
+    elif directory.exists() and (directory.is_symlink() or not directory.is_dir() or any(directory.iterdir())):
+        # A first delete may die between mkdir and writing the fence. An empty
+        # directory alone is recoverable, a populated one requires its marker.
+        raise RuntimeError("Missing document deletion format fence")
     suffix = existing.removeprefix(_INDEX_INSTANCE_ID_PREFIX)
     if (
         not existing.startswith(_INDEX_INSTANCE_ID_PREFIX)

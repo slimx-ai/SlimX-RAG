@@ -202,11 +202,85 @@ def test_docx_footnotes_follow_only_their_referencing_paragraph_or_cell() -> Non
             '<w:footnote w:id="7"><w:p>'
             '<w:r><w:rPr><w:vanish w:val="true"/></w:rPr><w:t>Hidden text</w:t></w:r>'
             '<w:r><w:rPr><w:vanish w:val="off"/></w:rPr><w:t>Excludes VAT</w:t></w:r>'
-            '</w:p></w:footnote>'
-            '</w:footnotes>',
+            "</w:p></w:footnote>"
+            "</w:footnotes>",
         )
     rows = DocxParser()._read_with_zip(buf.getvalue())
     assert [row[2] for row in rows] == ["Limit [Excludes VAT]", "Unit [kg]"]
+
+
+def test_docx_wrapped_references_and_visible_runs_only() -> None:
+    ns = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+    buf = BytesIO()
+    with ZipFile(buf, "w") as archive:
+        archive.writestr(
+            "word/document.xml",
+            f'<w:document xmlns:w="{ns}"><w:body><w:p>'
+            "<w:sdt><w:sdtContent><w:hyperlink><w:r><w:t>Rate</w:t><w:tab/><w:t>15</w:t>"
+            '<w:footnoteReference w:id="1"/></w:r></w:hyperlink></w:sdtContent></w:sdt>'
+            '<w:r><w:rPr><w:rStyle w:val="Child"/></w:rPr><w:t>Old</w:t><w:footnoteReference w:id="9"/></w:r>'
+            '<w:del><w:r><w:t>Removed</w:t><w:footnoteReference w:id="8"/></w:r></w:del></w:p>'
+            '<w:p><w:pPr><w:pStyle w:val="Hidden"/></w:pPr><w:r><w:t>Hidden</w:t></w:r>'
+            '<w:r><w:rPr><w:vanish w:val="0"/></w:rPr><w:t>Visible</w:t></w:r></w:p>'
+            "</w:body></w:document>",
+        )
+        rel = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+        archive.writestr(
+            "word/_rels/document.xml.rels",
+            f'<Relationships><Relationship Type="{rel}/footnotes" Target="notes.xml"/>'
+            f'<Relationship Type="{rel}/styles" Target="styles.xml"/></Relationships>',
+        )
+        archive.writestr(
+            "word/styles.xml",
+            f'<w:styles xmlns:w="{ns}"><w:style w:styleId="Hidden"><w:rPr><w:vanish/></w:rPr></w:style>'
+            '<w:style w:styleId="Child"><w:basedOn w:val="Hidden"/></w:style></w:styles>',
+        )
+        archive.writestr(
+            "word/notes.xml",
+            f'<w:footnotes xmlns:w="{ns}"><w:footnote w:id="1"><w:p>'
+            "<w:r><w:t>Excludes VAT</w:t><w:drawing><w:p><w:r><w:t>Box</w:t></w:r></w:p></w:drawing></w:r>"
+            "<w:del><w:r><w:t>Retracted</w:t></w:r></w:del></w:p></w:footnote></w:footnotes>",
+        )
+    rows = DocxParser()._read_with_zip(buf.getvalue())
+    assert [row[2] for row in rows] == ["Rate\t15 [Excludes VAT]", "Visible"]
+
+
+@pytest.mark.parametrize("native", [False, True])
+def test_docx_visible_table_rows_and_default_style(native: bool) -> None:
+    docx = pytest.importorskip("docx")
+    from docx.oxml import OxmlElement
+    from docx.oxml.ns import qn
+
+    document = docx.Document()
+    normal = document.styles["Normal"]
+    normal.element.set(qn("w:default"), "on")
+    normal.font.hidden = True
+    document.add_paragraph("Hidden by default")
+    table = document.add_table(rows=3, cols=2)
+    for row, label in zip(table.rows, ("Deleted row", "Current", "Total"), strict=True):
+        row.cells[0].paragraphs[0].add_run(label).font.hidden = False
+    table.rows[0]._tr.get_or_add_trPr().append(OxmlElement("w:del"))
+    table.cell(1, 1).paragraphs[0].add_run("Deleted cell").font.hidden = False
+    table.cell(1, 1)._tc.get_or_add_tcPr().append(OxmlElement("w:cellDel"))
+    table.cell(2, 0).merge(table.cell(2, 1))
+    for node in (table.cell(1, 0)._tc, table.rows[2]._tr):
+        control = OxmlElement("w:sdt")
+        content = OxmlElement("w:sdtContent")
+        control.append(content)
+        node.addprevious(control)
+        content.append(node)
+
+    table = document.add_table(rows=2, cols=2)
+    origin = table.cell(0, 0).merge(table.cell(1, 0))
+    origin.paragraphs[0].add_run("Deleted origin").font.hidden = False
+    table.cell(1, 1).paragraphs[0].add_run("Bottom").font.hidden = False
+    table.rows[0]._tr.get_or_add_trPr().append(OxmlElement("w:del"))
+
+    buf = BytesIO()
+    document.save(buf)
+    reader = DocxParser()._read_with_python_docx if native else DocxParser()._read_with_zip
+    expected = "Current\nTotal | Total" if native else "Current\nTotal"
+    assert [row[2] for row in reader(buf.getvalue())] == [expected, " | Bottom"]
 
 
 def test_docx_zip_fallback_preserves_headings_and_tables() -> None:

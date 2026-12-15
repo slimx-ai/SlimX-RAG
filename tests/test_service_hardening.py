@@ -856,3 +856,47 @@ def test_delete_commit_failure_and_cli_rebuild(client, tmp_path, monkeypatch, ca
     file.rename(kb / "w" / "fresh.md")
     assert main(args) == 0
     assert _index(client, "w", "a.md", "Retry").json()["detail"]["code"] == "document_deleted"
+
+
+@pytest.mark.parametrize("restore", ["index", "state", "ledger", "mismatched-row"])
+def test_retired_identity_blocks_mixed_restore(client: TestClient, restore: str, monkeypatch: pytest.MonkeyPatch):
+    if restore == "ledger":
+        monkeypatch.setenv("RAG_INDEX_BACKEND", "LOCAL")
+    assert _index(client, "w", "a", "Retired quokka").status_code == 200
+    assert _index(client, "w", "b", "Live quokka").status_code == 200
+    index, state = server._index_path(), server._state_path()
+    rows = [json.loads(line) for line in index.read_text().splitlines()]
+    for row in rows:
+        if row["metadata"]["document_id"] == "a":
+            row["metadata"]["doc_id"] = server.path_id("w/other")
+    snapshots = {
+        "index": (index, index.read_bytes()),
+        "state": (state, state.read_bytes()),
+        "mismatched-row": (index, b"\n".join(json.dumps(row).encode() for row in rows)),
+    }
+    if restore == "ledger":
+        # Importing a newer retirement into an already warm generation must invalidate it.
+        assert client.delete("/api/documents/absent?workspace_id=w").status_code == 200
+        assert ("w", "a") in _retrieve(client, "quokka", workspace_id="w")
+        (index.parent / ".slimx-deleted" / server.path_id("w/a")).touch()
+    else:
+        assert client.delete("/api/documents/a?workspace_id=w").status_code == 200
+        path, data = snapshots[restore]
+        path.write_bytes(data)
+        server._reset_index_cache()
+    assert client.get("/ready").status_code == 503
+    assert client.post("/api/retrieve", json=_QUERY).status_code == 503
+    assert client.get("/api/documents/a/chunks?workspace_id=w").status_code == 503
+
+
+def test_restore_without_format_fence_cannot_reopen_retired_generation(client: TestClient):
+    assert _index(client, "w", "a", "Retained quokka").status_code == 200
+    marker = server._index_instance_id_path()
+    unfenced = marker.read_bytes()
+    assert client.delete("/api/documents/never-indexed?workspace_id=w").status_code == 200
+    fenced = marker.read_bytes()
+    marker.write_bytes(unfenced)
+    assert client.get("/ready").status_code == 503
+    marker.write_bytes(fenced)
+    assert _retrieve(client, "quokka", workspace_id="w") == [("w", "a")]
+    assert _index(client, "w", "never-indexed", "Stale retry").status_code == 409

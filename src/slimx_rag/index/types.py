@@ -53,4 +53,4 @@ class IndexState:
 
     def save(self, path: Path) -> None:
         payload = {"version": self.version, "embed": self.embed, "docs": self.docs}
-        _atomic_write_text(path, json.dumps(payload, ensure_ascii=False, indent=2))
+        _atomic_write_text(path, json.dumps(payload, ensure_ascii=False, separators=(",", ":")))

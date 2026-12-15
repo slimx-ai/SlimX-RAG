@@ -53,6 +53,24 @@ def is_deleted(directory: Path, doc_id: str) -> bool:
     return True
 
 
+def retired_ids(index: Path) -> set[str]:
+    """Validate a restored ledger once per local backend load, never once per chunk."""
+    directory = deletion_directory(index)
+    try:
+        mode = directory.lstat().st_mode
+    except FileNotFoundError:
+        return set()
+    if not stat.S_ISDIR(mode):
+        raise RuntimeError("Invalid deletion directory")
+    retired = set()
+    for entry in directory.iterdir():
+        info = entry.lstat()
+        if not stat.S_ISREG(info.st_mode) or info.st_size or not re.fullmatch("[0-9a-f]{64}", entry.name):
+            raise RuntimeError("Invalid deletion record")
+        retired.add(entry.name)
+    return retired
+
+
 class LocalPublication:
     def __init__(self, index: Path, state: Path):
         self.files = (index, state, index.parent / INDEX_BUILD_RECEIPT_FILENAME)

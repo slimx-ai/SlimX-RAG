@@ -3899,6 +3899,7 @@ dependencies = [
     { name = "langchain-text-splitters" },
     { name = "numpy", version = "2.2.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.11'" },
     { name = "numpy", version = "2.3.5", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.11'" },
+    { name = "pydantic-core" },
     { name = "tqdm" },
 ]
 
@@ -3955,6 +3956,7 @@ requires-dist = [
     { name = "langchain-text-splitters", specifier = ">=1" },
     { name = "numpy", specifier = "<2.4.0" },
     { name = "psycopg", extras = ["binary"], marker = "extra == 'pgvector'", specifier = ">=3.1.0" },
+    { name = "pydantic-core", specifier = ">=2.20,<3" },
     { name = "pypdf", marker = "extra == 'doc'", specifier = ">=5.0" },
     { name = "python-docx", marker = "extra == 'doc'", specifier = ">=1.1" },
     { name = "python-multipart", marker = "extra == 'demo'", specifier = ">=0.0.9" },
