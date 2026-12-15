@@ -7,7 +7,10 @@ header/footer removal logic.
 
 from __future__ import annotations
 
+import importlib
+import sys
 from io import BytesIO
+from pathlib import Path
 from zipfile import ZipFile
 
 import pytest
@@ -209,14 +212,29 @@ def test_docx_footnotes_follow_only_their_referencing_paragraph_or_cell() -> Non
     assert [row[2] for row in rows] == ["Limit [Excludes VAT]", "Unit [kg]"]
 
 
-def test_docx_wrapped_references_and_visible_runs_only() -> None:
+def test_docx_wrapped_references_and_visible_runs_only(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    from fastapi.testclient import TestClient
+
+    server = importlib.import_module("slimx_rag.server.app")
+
+    # This minimal package exercises the ZIP reader even when python-docx is installed.
+    monkeypatch.setitem(sys.modules, "docx", None)
+    monkeypatch.setenv("RAG_INDEX_PATH", str(tmp_path / "index.jsonl"))
+    monkeypatch.setenv("RAG_STATE_PATH", str(tmp_path / "index_state.json"))
+    monkeypatch.setenv("RAG_EMBED_PROVIDER", "hash")
+    monkeypatch.setenv("RAG_INDEX_BACKEND", "local")
+    monkeypatch.setenv("RAG_AUTH_TOKEN", "test-token")
+    client = TestClient(server.app, headers={"Authorization": "Bearer test-token"})
+
     ns = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
     buf = BytesIO()
     with ZipFile(buf, "w") as archive:
         archive.writestr(
             "word/document.xml",
             f'<w:document xmlns:w="{ns}"><w:body><w:p>'
-            "<w:sdt><w:sdtContent><w:hyperlink><w:r><w:t>Rate</w:t><w:tab/><w:t>15</w:t>"
+            "<w:sdt><w:sdtContent><w:hyperlink><w:r><w:t>Tarif €</w:t><w:tab/><w:t>15</w:t>"
             '<w:footnoteReference w:id="1"/></w:r></w:hyperlink></w:sdtContent></w:sdt>'
             '<w:r><w:rPr><w:rStyle w:val="Child"/></w:rPr><w:t>Old</w:t><w:footnoteReference w:id="9"/></w:r>'
             '<w:del><w:r><w:t>Removed</w:t><w:footnoteReference w:id="8"/></w:r></w:del></w:p>'
@@ -241,8 +259,30 @@ def test_docx_wrapped_references_and_visible_runs_only() -> None:
             "<w:r><w:t>Excludes VAT</w:t><w:drawing><w:p><w:r><w:t>Box</w:t></w:r></w:p></w:drawing></w:r>"
             "<w:del><w:r><w:t>Retracted</w:t></w:r></w:del></w:p></w:footnote></w:footnotes>",
         )
-    rows = DocxParser()._read_with_zip(buf.getvalue())
-    assert [row[2] for row in rows] == ["Rate\t15 [Excludes VAT]", "Visible"]
+
+    def index(**fields: str) -> dict:
+        response = client.post(
+            "/api/index/file",
+            data={"workspace_id": "w", "document_id": "d", **fields},
+            files={"file": ("quote.docx", buf.getvalue())},
+        )
+        assert response.status_code == 200
+        assert all(secret not in response.text for secret in ("Removed", "Retracted", "Hidden", "Old", "Box"))
+        return response.json()
+
+    plain = index()
+    assert "reader_text" not in plain
+    expected = "Tarif €\t15 [Excludes VAT]\n\nVisible"
+    projected = index(include_reader_text="true")
+    assert projected.pop("reader_text") == expected
+    assert "Excludes VAT" not in str(projected) + str(plain) + caplog.text
+    assert plain["index_build_receipt"] == projected["index_build_receipt"]
+    monkeypatch.setattr(server, "MAX_READER_BYTES", len(expected.encode()) - 1)
+    assert "reader_text" not in index(include_reader_text="true")
+    monkeypatch.setattr(server, "MAX_READER_BYTES", len(expected.encode()))
+    assert index(include_reader_text="true")["reader_text"] == expected
+    monkeypatch.setattr(server, "MAX_TEXT_CHARS", len(expected) - 1)
+    assert "reader_text" not in index(include_reader_text="true")
 
 
 @pytest.mark.parametrize("native", [False, True])

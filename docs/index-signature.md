@@ -135,7 +135,9 @@ Successful indexing responses also include `document_pipeline`:
   `file_chunk_config_fingerprint`. Releases before 0.3.0 reported the recursive-character chunker
   with `parser=null` and the `text_chunk_config_fingerprint`.
 - `/api/index/file`: `ingest_mode="file"`, structured-token chunker, actual source type,
-  parser name/version, and extraction backend/version
+  parser name/version, and extraction backend/version.
+  With multipart `include_reader_text=true`, successful DOCX indexing also returns the visible
+  paragraphs and referenced footnotes in `reader_text` unless they exceed `RAG_MAX_TEXT_CHARS` or 4 MiB UTF-8.
 
 The receipt identifies which chunk fingerprint applies to that document. `index_shaping_version`
 is `index-shaping-v6`. Rebuild older indexes with the same model and deletion records to preserve
