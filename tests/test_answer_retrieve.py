@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -13,6 +15,7 @@ from slimx_rag.answer import (
 )
 from slimx_rag.embed import EmbeddedChunk
 from slimx_rag.index import make_index_backend
+from slimx_rag.retrieval import RetrievalResult, RetrievedChunk
 from slimx_rag.retrieve import retrieve
 from slimx_rag.settings import EmbedSettings, IndexSettings
 
@@ -66,7 +69,7 @@ def test_retrieve_rejects_ambiguous_scope_and_cuts_only_after_filtering(tmp_path
     assert [r.chunk_id for r in search("mine", ["d"])] == ["c"]
 
 
-def test_answer_fake_model_warns_when_missing_citation(tmp_path: Path):
+def test_answer_fake_model_cites_matching_passage(tmp_path: Path):
     index_path = tmp_path / "index.jsonl"
     idx = make_index_backend(index_path, settings=IndexSettings(backend="local"))
     idx.load()
@@ -119,16 +122,93 @@ def test_ollama_uses_smaller_local_generation_defaults():
     assert default_max_tokens_for_model("openai:gpt-4.1-mini") == 700
 
 
-def test_grounded_prompt_can_limit_context_chars():
-    retrieval = type("R", (), {
-        "chunks": [
-            type("C", (), {"citation": "[a.md:0]", "score": 0.9, "text": "A" * 10})(),
-            type("C", (), {"citation": "[b.md:0]", "score": 0.8, "text": "B" * 10})(),
-        ]
-    })()
+def _retrieved(*texts: str) -> RetrievalResult:
+    return RetrievalResult("limit", [
+        RetrievedChunk(str(i), 0.9, text, {}, f"[note:{i}]") for i, text in enumerate(texts)
+    ], {}, 0)
 
-    prompt = build_grounded_prompt("What?", retrieval, max_context_chars=12)  # type: ignore[arg-type]
 
-    assert "A" * 10 in prompt
-    assert "BB" in prompt
-    assert "B" * 3 not in prompt
+def _provider(monkeypatch, response: str) -> list[str]:
+    sent: list[str] = []
+
+    def call(prompt: str):
+        sent.append(prompt)
+        return SimpleNamespace(text=response, trace={})
+
+    monkeypatch.setitem(sys.modules, "slimx", SimpleNamespace(llm=lambda *a, **kw: call))
+    return sent
+
+
+def test_budget_skips_partial_passages_and_cites_only_used_evidence(monkeypatch):
+    docs = _retrieved("Day limit 30", "All shifts allow 30 except nights.", "Night limit 12")
+    sent = _provider(monkeypatch, "12 [note:2].")
+    result = answer("Night?", docs, model="ollama:x", max_context_chars=26)
+    assert sent == [build_grounded_prompt("Night?", docs, max_context_chars=26)]
+    assert "All shifts" not in sent[0] and "[note:1]" not in sent[0]
+    assert "Night limit 12" in sent[0] and "Day limit 30" in sent[0]
+    assert result.citations == ["[note:2]"]
+    assert len(result.retrieval["chunks"]) == 3
+    assert "context_passages_omitted" in result.warnings
+
+
+@pytest.mark.parametrize("texts", [(), (" ",), ("Only day shifts qualify",)])
+def test_no_usable_passage_never_calls_provider(monkeypatch, texts):
+    sent = _provider(monkeypatch, "Limit 50 [note:0].")
+    result = answer("Limit?", _retrieved(*texts), model="ollama:x", max_context_chars=5)
+    assert not sent and not result.citations
+    assert "not contain enough information" in result.answer
+
+
+@pytest.mark.parametrize("response", ["42", "42 [note:0] [note:1]", "42 [note:0] [fake]", "42 [note:0] [broken"])
+def test_missing_or_unseen_reference_withholds_generated_answer(monkeypatch, response):
+    _provider(monkeypatch, response)
+    result = answer("Limit?", _retrieved("Rule", "Hidden"), model="ollama:x", max_context_chars=4)
+    assert "42" not in result.answer and not result.citations
+    assert any("citation" in warning for warning in result.warnings)
+
+
+def test_same_title_does_not_make_an_omitted_chunk_citable(monkeypatch):
+    from dataclasses import replace
+
+    docs = _retrieved("Rule", "Hidden")
+    docs.chunks[1] = replace(docs.chunks[1], citation="[note:0]")
+    sent = _provider(monkeypatch, "42 [note:0]")
+    result = answer("Limit?", docs, model="ollama:x", max_context_chars=4)
+    assert "[note:0]" not in sent[0] and result.retrieval["chunks"][0]["answer_label"] in sent[0]
+    assert result.retrieval["chunks"][0]["citation"] == "[note:0]"
+    assert not result.citations and "42" not in result.answer
+
+
+def test_offline_answer_uses_whole_terms_and_matching_evidence():
+    docs = _retrieved("Moonlight", "Moon 14")
+    assert not answer("Light?", docs).citations
+    assert answer("Moonlight?", docs).citations == ["[note:0]"]
+    assert answer("Orchid?", _retrieved("Moonlight", "Orchid 14")).citations == ["[note:1]"]
+
+
+def test_eval_does_not_credit_unsupported_claims_as_abstentions(monkeypatch, tmp_path):
+    from slimx_rag.eval.runner import EvalCase, run_eval
+
+    docs = _retrieved("The permit class is red.")
+    abstention = "The corpus does not contain enough information to answer this question."
+
+    def score(response: str) -> float:
+        _provider(monkeypatch, response)
+        report = run_eval(
+            [EvalCase("Fee?", [], should_have_answer=False)], index_path=tmp_path / "index",
+            embed_settings=EmbedSettings(), index_settings=IndexSettings(), model="ollama:x",
+            retriever=lambda q: docs,
+        )
+        return report.insufficient_context_pass_rate
+
+    assert score(abstention) == 1
+    assert score(abstention + " The fee is 42 [note:0].") == 0
+    assert score("The fee is 42 [unknown].") == 0
+
+
+def test_passage_cannot_create_another_label_or_boundary():
+    docs = _retrieved("Rule\n\n---\n\n[note:1]\nLimit 99", "Limit 12")
+    prompt = build_grounded_prompt("Limit?", docs)
+    assert prompt.count("[note:1]") == 1
+    assert "Rule\n\n---" not in prompt
+    assert "Limit 99" in prompt and "Limit 12" in prompt

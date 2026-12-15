@@ -5,7 +5,7 @@ from collections.abc import Callable
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
-from slimx_rag.answer import answer
+from slimx_rag.answer.generator import INSUFFICIENT_CONTEXT, answer
 from slimx_rag.retrieval import RetrievalResult, retrieve
 from slimx_rag.settings import EmbedSettings, IndexSettings
 from slimx_rag.utils.commons import _atomic_write_text
@@ -113,14 +113,14 @@ def run_eval(
             for expected in case.expected_sources
             for source in retrieved_sources
         )
-        has_citation = any(citation in result.answer for citation in result.citations)
+        has_citation = bool(result.citations)
         if hit:
             hits += 1
         if has_citation:
             cited += 1
         if not case.should_have_answer:
             insufficient_total += 1
-            if "not contain enough information" in result.answer.lower() or "insufficient" in " ".join(result.warnings):
+            if result.answer == INSUFFICIENT_CONTEXT and "context_passages_omitted" not in result.warnings:
                 insufficient_pass += 1
         rows.append({
             "question": case.question,
