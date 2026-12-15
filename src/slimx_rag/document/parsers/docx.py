@@ -11,6 +11,7 @@ from __future__ import annotations
 import posixpath
 import re
 import xml.etree.ElementTree as ET
+from collections.abc import Iterable, Iterator
 from importlib.metadata import PackageNotFoundError, version
 from io import BytesIO
 from zipfile import BadZipFile, ZipFile
@@ -68,6 +69,14 @@ def _style_to_element(style_name: str | None) -> tuple[ElementType, int | None]:
     return ElementType.PARAGRAPH, None
 
 
+def _note_parts(runs: Iterable[ET.Element], name: str) -> Iterator[ET.Element]:
+    # Only direct run formatting is available in both readers.
+    for run in runs:
+        hidden = run.find(f"{{{_W}}}rPr/{{{_W}}}vanish")
+        if hidden is None or hidden.get(f"{{{_W}}}val", "").lower() in {"0", "false", "off"}:
+            yield from run.findall(f"{{{_W}}}{name}")
+
+
 def _footnotes(archive: ZipFile) -> dict[str, str]:
     rels = "word/_rels/document.xml.rels"
     if rels not in archive.namelist():
@@ -81,7 +90,8 @@ def _footnotes(archive: ZipFile) -> dict[str, str]:
         root = ET.fromstring(archive.read(path))
         return {
             note.attrib[f"{{{_W}}}id"]: " ".join(
-                "".join(t.text or "" for t in p.iter(f"{{{_W}}}t")) for p in note.iter(f"{{{_W}}}p")
+                "".join(t.text or "" for t in _note_parts(p.iter(f"{{{_W}}}r"), "t"))
+                for p in note.iter(f"{{{_W}}}p")
             ).strip()
             for note in root.findall(f"{{{_W}}}footnote")
             if note.get(f"{{{_W}}}type", "normal") == "normal"
@@ -90,8 +100,7 @@ def _footnotes(archive: ZipFile) -> dict[str, str]:
 
 
 def _with_notes(text: str, paragraph: ET.Element, notes: dict[str, str]) -> str:
-    # Only references in visible runs contribute. Never append the entire notes part.
-    for ref in paragraph.findall(f"{{{_W}}}r/{{{_W}}}footnoteReference"):
+    for ref in _note_parts(paragraph.findall(f"{{{_W}}}r"), "footnoteReference"):
         key = ref.get(f"{{{_W}}}id", "")
         note = notes.get(key)
         if note is None:

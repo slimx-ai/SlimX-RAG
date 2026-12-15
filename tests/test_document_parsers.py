@@ -176,7 +176,8 @@ def _minimal_docx_bytes() -> bytes:
 def test_docx_footnotes_follow_only_their_referencing_paragraph_or_cell() -> None:
     ns = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
     body = (
-        '<w:p><w:r><w:t>Limit</w:t><w:footnoteReference w:id="7"/>'
+        '<w:p><w:r><w:rPr><w:vanish/></w:rPr><w:footnoteReference w:id="10"/></w:r>'
+        '<w:r><w:rPr><w:vanish w:val="0"/></w:rPr><w:t>Limit</w:t><w:footnoteReference w:id="7"/>'
         '<w:footnoteReference w:id="7"/></w:r></w:p>'
     )
     cell = '<w:tc><w:p><w:r><w:t>Unit</w:t><w:footnoteReference w:id="8"/></w:r></w:p></w:tc>'
@@ -197,7 +198,11 @@ def test_docx_footnotes_follow_only_their_referencing_paragraph_or_cell() -> Non
             f'<w:footnotes xmlns:w="{ns}">'
             '<w:footnote w:id="9"><w:p><w:r><w:t>Unreferenced</w:t></w:r></w:p></w:footnote>'
             '<w:footnote w:id="8"><w:p><w:r><w:t>kg</w:t></w:r></w:p></w:footnote>'
-            '<w:footnote w:id="7"><w:p><w:r><w:t>Excludes VAT</w:t></w:r></w:p></w:footnote>'
+            '<w:footnote w:id="10"><w:p><w:r><w:t>Hidden reference</w:t></w:r></w:p></w:footnote>'
+            '<w:footnote w:id="7"><w:p>'
+            '<w:r><w:rPr><w:vanish w:val="true"/></w:rPr><w:t>Hidden text</w:t></w:r>'
+            '<w:r><w:rPr><w:vanish w:val="off"/></w:rPr><w:t>Excludes VAT</w:t></w:r>'
+            '</w:p></w:footnote>'
             '</w:footnotes>',
         )
     rows = DocxParser()._read_with_zip(buf.getvalue())

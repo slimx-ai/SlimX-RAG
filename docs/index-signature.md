@@ -77,7 +77,9 @@ older server or document record is unknown compatibility and should also be trea
 needing reindex, not as compatible.
 
 The version 2 DOCX parser includes referenced Word footnotes alongside their
-paragraph or table cell. The parser registry fingerprint changes for every corpus,
+paragraph or table cell. It skips references and note text hidden by direct
+`w:vanish` formatting. It does not resolve inherited styles or redact hidden
+text in the document body. The parser registry fingerprint changes for every corpus,
 including those without DOCX files. Drain writes and rebuild on a separate volume
 from current, authorized originals before switching. Keep the prior engine and
 paired volume for rollback. Reconcile all intervening deletions before reactivation.
