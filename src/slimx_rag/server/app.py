@@ -5,6 +5,7 @@ import errno
 import json
 import logging
 import os
+import re
 import secrets
 import threading
 import time
@@ -43,7 +44,7 @@ from slimx_rag.index import (
     write_index_build_receipt,
 )
 from slimx_rag.index.publication import LocalPublication, deletion_record, is_deleted
-from slimx_rag.index.signature import deletion_directory
+from slimx_rag.index.signature import deletion_directory, same_embedding_space
 from slimx_rag.index.types import SearchResult
 from slimx_rag.retrieval import (
     Bm25Index,
@@ -118,7 +119,7 @@ def _load_embed_override() -> dict[str, Any]:
 
 def _embed_settings() -> EmbedSettings:
     # Env supplies defaults; a persisted override (set at runtime via the admin endpoint)
-    # wins so ControlRoom can switch the embedding model/device without an image change.
+    # wins so a model change survives a service restart.
     override = _load_embed_override()
     dim = override.get("dim")
     return EmbedSettings(
@@ -855,8 +856,8 @@ def _resolve_eval_dataset(dataset: str) -> Path:
 
 
 class EmbeddingConfigRequest(BaseModel):
-    # All optional; omitted fields keep the current value. Setting any of these changes the
-    # vector space, so the index is reset and must be rebuilt by re-indexing documents.
+    # Omitted settings keep their current values. An explicit null means no instance was observed.
+    expected_index_instance_id: str | None = Field(default=None, pattern=r"^idx_[0-9a-f]{32}$")
     provider: str | None = None
     model: str | None = None
     hf_model: str | None = None
@@ -1063,6 +1064,14 @@ def health() -> dict[str, Any]:
     }
 
 
+def _embedding_maintenance(index: IndexSettings, embed: EmbedSettings) -> dict[str, object]:
+    revision = embed.revision if embed.provider == "hf" else None
+    return {
+        "embedding_reset_cas": index.backend in {"local", "faiss"},
+        "hf_revision": revision if revision and re.fullmatch(r"[0-9a-f]{40}", revision) else None,
+    }
+
+
 @app.get("/ready")
 def ready(authorization: str | None = Header(default=None)) -> JSONResponse:
     """Deep readiness: prove the service can actually index/retrieve, not just echo config.
@@ -1102,6 +1111,7 @@ def ready(authorization: str | None = Header(default=None)) -> JSONResponse:
                 "auth_enabled": _auth_enabled(),
                 "engine_version": get_engine_version(),
                 "index_signature": authoritative_signature or partial,
+                **_embedding_maintenance(index_settings, embed_settings),
                 **extra,
             },
         )
@@ -1231,6 +1241,7 @@ def ready(authorization: str | None = Header(default=None)) -> JSONResponse:
                     "auth_enabled": _auth_enabled(),
                     "engine_version": get_engine_version(),
                     "index_signature": authoritative_signature or active_signature,
+                    **_embedding_maintenance(index_settings, embed_settings),
                     "index_signature_source": ("persisted_build" if receipt is not None else "configured_partial"),
                 },
             )
@@ -1306,17 +1317,7 @@ def config(authorization: str | None = Header(default=None)) -> dict[str, Any]:
         }
 
 
-@app.post("/api/admin/embedding")
-def set_embedding(payload: EmbeddingConfigRequest, authorization: str | None = Header(default=None)) -> dict[str, Any]:
-    """Set the active embedding config and reset the index (guarded by the demo token).
-
-    Switching the embedding model/device changes the vector space and resets the index.
-    ControlRoom must then re-index its documents under the new embedding. The choice is
-    persisted alongside the index, so it survives a restart.
-    """
-    _check_token(authorization)
-    current = _embed_settings()
-    override_revision = str(_load_embed_override().get("revision") or "") or None
+def _embedding_change(payload: EmbeddingConfigRequest, current: EmbedSettings) -> EmbedSettings:
     new_hf_model = payload.hf_model or current.hf_model
     if payload.hf_revision:
         revision: str | None = payload.hf_revision
@@ -1343,12 +1344,40 @@ def set_embedding(payload: EmbeddingConfigRequest, authorization: str | None = H
         merged.validate()
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
-    index_settings = _index_settings()
-    if index_settings.backend not in {"local", "faiss"}:
-        raise HTTPException(
-            status_code=409,
-            detail=(f"index reset is unsupported for backend {index_settings.backend!r}; reset its corpus externally"),
-        )
+    return merged
+
+
+def _check_embedding_change(current: EmbedSettings, merged: EmbedSettings, backend: str) -> None:
+    # Allow initial placement only on a fresh volume.
+    if not same_embedding_space(current, merged):
+        return
+    files = [_index_path(), _state_path(), _index_build_receipt_path()]
+    if backend == "faiss":
+        files.append(_index_path().with_suffix(_index_path().suffix + ".meta.json"))
+    if current == merged or any(path.exists() for path in files):
+        raise HTTPException(status_code=409, detail={"code": "embedding_space_unchanged"})
+
+
+@app.post("/api/admin/embedding")
+def set_embedding(payload: EmbeddingConfigRequest, authorization: str | None = Header(default=None)) -> dict[str, Any]:
+    """Initialize an empty volume or reset for a different embedding space."""
+    _check_token(authorization)
+    with _locked_corpus() as lease:
+        observed = lease.instance_id
+        if "expected_index_instance_id" in payload.model_fields_set and payload.expected_index_instance_id != observed:
+            raise HTTPException(status_code=409, detail={"code": "index_generation_changed"})
+        index_settings = _index_settings()
+        if index_settings.backend not in {"local", "faiss"}:
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    f"index reset is unsupported for backend {index_settings.backend!r}; reset its corpus externally"
+                ),
+            )
+        current = _embed_settings()
+        override_revision = str(_load_embed_override().get("revision") or "") or None
+        merged = _embedding_change(payload, current)
+        _check_embedding_change(current, merged, index_settings.backend)
     # Preflight every resource needed to describe the new build before touching the old
     # corpus. A missing HF model/dependency/tokenizer can never destroy a working index.
     try:
@@ -1358,9 +1387,13 @@ def set_embedding(payload: EmbeddingConfigRequest, authorization: str | None = H
         raise HTTPException(status_code=422, detail=f"embedder_preflight_failed: {type(exc).__name__}") from exc
     # Keep a revision the override already carries (a switched model's pin) when the request did
     # not name one; never adopt the image's env revision into the file.
-    keep_persisted_revision = override_revision is not None and revision == override_revision
+    keep_persisted_revision = override_revision is not None and merged.revision == override_revision
     try:
-        with _locked_corpus(create=True) as lease:
+        with _locked_corpus() as lease:
+            if lease.instance_id != observed or _index_settings() != index_settings or _embed_settings() != current:
+                raise HTTPException(status_code=409, detail={"code": "index_generation_changed"})
+            # A first document may have arrived without rotating the generation.
+            _check_embedding_change(current, merged, index_settings.backend)
             new_instance_id = _reset_index(
                 index_settings,
                 lease=lease,
@@ -1377,6 +1410,7 @@ def set_embedding(payload: EmbeddingConfigRequest, authorization: str | None = H
             "provider": merged.provider,
             "model": merged.model,
             "hf_model": merged.hf_model,
+            "hf_revision": merged.revision if merged.provider == "hf" else None,
             "dim": merged.dim,
             "device": merged.device,
         },

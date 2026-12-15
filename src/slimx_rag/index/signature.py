@@ -204,6 +204,17 @@ def _embedding_config(
     return config
 
 
+def same_embedding_space(left: EmbedSettings, right: EmbedSettings) -> bool:
+    """Compare only configured vector-space inputs, before loading either model."""
+
+    def configured(settings: EmbedSettings) -> dict[str, object]:
+        return _embedding_config(
+            settings, model=_effective_embedding_model(settings), dimension=None, runtime_identity=None
+        )
+
+    return configured(left) == configured(right)
+
+
 def _index_shaping_config(settings: IndexSettings) -> tuple[tuple[str, ...] | None, str]:
     whitelist = (
         tuple(sorted({str(key).strip() for key in settings.metadata_whitelist if str(key).strip()}))
@@ -759,5 +770,6 @@ __all__ = [
     "locked_index_instance",
     "read_index_instance_id",
     "resolve_embedding_dimension",
+    "same_embedding_space",
     "write_index_build_receipt",
 ]

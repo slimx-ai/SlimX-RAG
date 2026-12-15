@@ -203,12 +203,13 @@ A local query crossing a generation or embedding change returns retryable 409
 
 ## Reset behavior
 
-`POST /api/admin/embedding` can verify corpus reset for the local JSONL and FAISS backends.
-It initializes the requested embedder/tokenizer before mutation, then stages the identity,
-receipt, override, state, and corpus artifacts as one reset transaction. A failure restores
-the prior build. If restoration itself cannot be proven, the endpoint reports
-`index_reset_partial_failure` and leaves the active identity/receipt invalidated rather than
-describing a partial corpus as the old successful build.
+On local JSONL and FAISS, `POST /api/admin/embedding` refuses device-only or repeated
+settings on an existing corpus (409 `embedding_space_unchanged`). Check `/ready` for
+`embedding_reset_cas: true` and the active HF commit (`hf_revision`). Send the observed
+`expected_index_instance_id` (null for no instance) to reject a race under the write lock
+(409 `index_generation_changed`). After model and tokenizer preflight, one transaction
+replaces the corpus, identity, receipt, override and state. Failed rollback invalidates
+the identity and receipt and reports `index_reset_partial_failure`.
 
 Qdrant and pgvector currently have no host-level truncate primitive, so the endpoint returns
 HTTP 409 before changing the embedding override, corpus metadata, or instance identity.

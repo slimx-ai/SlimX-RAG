@@ -359,7 +359,7 @@ def test_paused_reader_uses_authoritative_generation(client: TestClient, monkeyp
                 # Even explicit eviction cannot revoke the reader's old reference.
                 server._reset_index_cache()
             elif change == "reset":
-                assert client.post("/api/admin/embedding", json={"model": "changed"}).status_code == 200
+                assert client.post("/api/admin/embedding", json={"dim": 24}).status_code == 200
             else:
                 assert _index(client, "w", "a", "New quokka").status_code == 200
         finally:
@@ -821,7 +821,7 @@ def test_delete_retires_inflight_and_future_ingest(client: TestClient, monkeypat
     assert ack["workspace_id"] == "w" and ack["deletion_fenced"] is True
     assert _texts(client) == []
     assert _index(client, "other", "a", "Allowed").status_code == 200
-    assert client.post("/api/admin/embedding", json={"model": "changed"}).status_code == 200
+    assert client.post("/api/admin/embedding", json={"dim": 24}).status_code == 200
     assert send().json()["detail"]["code"] == "document_deleted"
     assert _index(client, "w", "new", "Recreated").status_code == 200
 
