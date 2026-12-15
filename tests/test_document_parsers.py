@@ -245,6 +245,44 @@ def test_docx_wrapped_references_and_visible_runs_only() -> None:
     assert [row[2] for row in rows] == ["Rate\t15 [Excludes VAT]", "Visible"]
 
 
+@pytest.mark.parametrize("native", [False, True])
+def test_docx_visible_table_rows_and_default_style(native: bool) -> None:
+    docx = pytest.importorskip("docx")
+    from docx.oxml import OxmlElement
+    from docx.oxml.ns import qn
+
+    document = docx.Document()
+    normal = document.styles["Normal"]
+    normal.element.set(qn("w:default"), "on")
+    normal.font.hidden = True
+    document.add_paragraph("Hidden by default")
+    table = document.add_table(rows=3, cols=2)
+    for row, label in zip(table.rows, ("Deleted row", "Current", "Total"), strict=True):
+        row.cells[0].paragraphs[0].add_run(label).font.hidden = False
+    table.rows[0]._tr.get_or_add_trPr().append(OxmlElement("w:del"))
+    table.cell(1, 1).paragraphs[0].add_run("Deleted cell").font.hidden = False
+    table.cell(1, 1)._tc.get_or_add_tcPr().append(OxmlElement("w:cellDel"))
+    table.cell(2, 0).merge(table.cell(2, 1))
+    for node in (table.cell(1, 0)._tc, table.rows[2]._tr):
+        control = OxmlElement("w:sdt")
+        content = OxmlElement("w:sdtContent")
+        control.append(content)
+        node.addprevious(control)
+        content.append(node)
+
+    table = document.add_table(rows=2, cols=2)
+    origin = table.cell(0, 0).merge(table.cell(1, 0))
+    origin.paragraphs[0].add_run("Deleted origin").font.hidden = False
+    table.cell(1, 1).paragraphs[0].add_run("Bottom").font.hidden = False
+    table.rows[0]._tr.get_or_add_trPr().append(OxmlElement("w:del"))
+
+    buf = BytesIO()
+    document.save(buf)
+    reader = DocxParser()._read_with_python_docx if native else DocxParser()._read_with_zip
+    expected = "Current\nTotal | Total" if native else "Current\nTotal"
+    assert [row[2] for row in reader(buf.getvalue())] == [expected, " | Bottom"]
+
+
 def test_docx_zip_fallback_preserves_headings_and_tables() -> None:
     parser = DocxParser()
     rows = parser._read_with_zip(_minimal_docx_bytes())

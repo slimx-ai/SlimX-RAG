@@ -72,15 +72,23 @@ def _style_to_element(style_name: str | None) -> tuple[ElementType, int | None]:
 
 _WQ = f"{{{_W}}}"
 _WRAPPERS = {_WQ + tag for tag in ("hyperlink", "sdt", "sdtContent", "ins", "moveTo", "smartTag", "fldSimple")}
+_DELETED_TABLE_PART = {_WQ + "tr": f"{_WQ}trPr/{_WQ}del", _WQ + "tc": f"{_WQ}tcPr/{_WQ}cellDel"}
 
 
-def _content(parent: ET.Element, *names: str) -> Iterator[Any]:
+def _deleted(node: ET.Element) -> bool:
+    marker = _DELETED_TABLE_PART.get(node.tag)
+    return marker is not None and node.find(marker) is not None
+
+
+def _content(parent: ET.Element, *names: str, keep_grid: bool = False) -> Iterator[Any]:
     # Walk both python-docx typed XML nodes and ElementTree elements. A descendant search also enters deleted
     # revisions, drawings, text boxes and the properties of content controls.
     tags = {_WQ + name for name in names}
     stack = list(reversed(list(parent)))
     while stack:
         node = stack.pop()
+        if not keep_grid and _deleted(node):
+            continue
         if node.tag in tags:
             yield node
         elif node.tag in _WRAPPERS or (names == ("p",) and node.tag in {_WQ + "tbl", _WQ + "tr", _WQ + "tc"}):
@@ -114,7 +122,7 @@ class _WordText:
         styles = _part(archive, "styles")
         self.styles = {s.get(_WQ + "styleId"): s for s in styles.findall(_WQ + "style")}
         self.defaults = {
-            s.get(_WQ + "type"): key for key, s in self.styles.items() if s.get(_WQ + "default") in {"1", "true"}
+            s.get(_WQ + "type"): key for key, s in self.styles.items() if s.get(_WQ + "default") in {"1", "true", "on"}
         }
         self.hidden = _on(styles.find(f"{_WQ}docDefaults/{_WQ}rPrDefault/{_WQ}rPr/{_WQ}vanish"))
         self.notes: dict[str, str] = {}
@@ -216,10 +224,23 @@ class DocxParser:
                 el_type, level = _style_to_element(style)
                 out.append((el_type, level, text))
             elif tag == "tbl":
+                # Expose wrapped rows and cells directly to python-docx. Keep deleted grid positions
+                # until after resolving merges, then suppress content originating in deleted rows.
+                rows = list(_content(child, "tr", keep_grid=True))
+                for row in rows:
+                    row[:] = [*row.findall(_WQ + "trPr"), *_content(row, "tc", keep_grid=True)]
+                child[:] = [*child.findall(_WQ + "tblPr"), *child.findall(_WQ + "tblGrid"), *rows]
                 table = Table(child, document)
                 rows_text = [
-                    " | ".join("\n".join(reader.paragraph(p) for p in _content(cell._tc, "p")) for cell in row.cells)
+                    " | ".join(
+                        ""
+                        if _deleted(cell._tc.getparent())
+                        else "\n".join(reader.paragraph(p) for p in _content(cell._tc, "p"))
+                        for cell in row.cells
+                        if not _deleted(cell._tc)
+                    )
                     for row in table.rows
+                    if not _deleted(row._tr)
                 ]
                 text = "\n".join(r for r in rows_text if r.strip())
                 if text:
@@ -258,9 +279,9 @@ class DocxParser:
                 out.append((el_type, level, text))
             elif tag == "tbl":
                 row_texts: list[str] = []
-                for tr in child.findall(f"{{{_W}}}tr"):
+                for tr in _content(child, "tr"):
                     cells = []
-                    for tc in tr.findall(f"{{{_W}}}tc"):
+                    for tc in _content(tr, "tc"):
                         cells.append("\n".join(reader.paragraph(p) for p in _content(tc, "p")))
                     row_texts.append(" | ".join(cells))
                 text = "\n".join(r for r in row_texts if r.strip())
