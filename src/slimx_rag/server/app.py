@@ -5,6 +5,7 @@ import errno
 import json
 import logging
 import os
+import re
 import secrets
 import threading
 import time
@@ -1063,6 +1064,14 @@ def health() -> dict[str, Any]:
     }
 
 
+def _embedding_maintenance(index: IndexSettings, embed: EmbedSettings) -> dict[str, object]:
+    revision = embed.revision if embed.provider == "hf" else None
+    return {
+        "embedding_reset_cas": index.backend in {"local", "faiss"},
+        "hf_revision": revision if revision and re.fullmatch(r"[0-9a-f]{40}", revision) else None,
+    }
+
+
 @app.get("/ready")
 def ready(authorization: str | None = Header(default=None)) -> JSONResponse:
     """Deep readiness: prove the service can actually index/retrieve, not just echo config.
@@ -1102,6 +1111,7 @@ def ready(authorization: str | None = Header(default=None)) -> JSONResponse:
                 "auth_enabled": _auth_enabled(),
                 "engine_version": get_engine_version(),
                 "index_signature": authoritative_signature or partial,
+                **_embedding_maintenance(index_settings, embed_settings),
                 **extra,
             },
         )
@@ -1231,6 +1241,7 @@ def ready(authorization: str | None = Header(default=None)) -> JSONResponse:
                     "auth_enabled": _auth_enabled(),
                     "engine_version": get_engine_version(),
                     "index_signature": authoritative_signature or active_signature,
+                    **_embedding_maintenance(index_settings, embed_settings),
                     "index_signature_source": ("persisted_build" if receipt is not None else "configured_partial"),
                 },
             )
@@ -1399,6 +1410,7 @@ def set_embedding(payload: EmbeddingConfigRequest, authorization: str | None = H
             "provider": merged.provider,
             "model": merged.model,
             "hf_model": merged.hf_model,
+            "hf_revision": merged.revision if merged.provider == "hf" else None,
             "dim": merged.dim,
             "device": merged.device,
         },

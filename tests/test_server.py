@@ -51,6 +51,7 @@ def test_ready_reports_deep_readiness(client: TestClient) -> None:
     assert res.status_code == 200
     body = res.json()
     assert body["ready"] is True
+    assert body["embedding_reset_cas"] is True and body["hf_revision"] is None
     assert body["index_backend"] == "local"
     assert body["embed_dim"] == 16  # matches the built index's embedder
     assert body["index_signature"]["embedding_dimension"] == 16

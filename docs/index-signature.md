@@ -204,7 +204,8 @@ A local query crossing a generation or embedding change returns retryable 409
 ## Reset behavior
 
 On local JSONL and FAISS, `POST /api/admin/embedding` refuses device-only or repeated
-settings on an existing corpus (409 `embedding_space_unchanged`). Send the observed
+settings on an existing corpus (409 `embedding_space_unchanged`). Check `/ready` for
+`embedding_reset_cas: true` and the active HF commit (`hf_revision`). Send the observed
 `expected_index_instance_id` (null for no instance) to reject a race under the write lock
 (409 `index_generation_changed`). After model and tokenizer preflight, one transaction
 replaces the corpus, identity, receipt, override and state. Failed rollback invalidates

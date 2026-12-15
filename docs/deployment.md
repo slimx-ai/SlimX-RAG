@@ -62,5 +62,5 @@ A change of answer model alone requires no reindex.
 The experimental `Dockerfile.gpu` uses PyTorch 2.7.1 with CUDA 12.6. Give that worker
 exclusive access to one device and check the loaded `embed_device` on `/ready`. A CUDA
 runtime error holds that encoder until replacement. Inspect the device first. Drain work
-and confirm release before switching. Never schedule work via the embedding admin route,
-which resets the index. The CPU image remains the qualified choice.
+and confirm release before switching. [Embedding maintenance](index-signature.md#reset-behavior)
+refuses placement-only changes on a populated index. The CPU image remains the qualified choice.
