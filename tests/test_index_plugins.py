@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import pytest
+
 from slimx_rag.embed import EmbeddedChunk
 from slimx_rag.index import make_index_backend
 from slimx_rag.settings import EmbedSettings, IndexSettings
@@ -103,6 +105,23 @@ def test_local_query_ranks_by_cosine_and_survives_mutation(tmp_path):
     top = idx.query([1.0, 0.0], top_k=3)
     assert top[0].chunk_id == "exact"
     assert "near" not in {r.chunk_id for r in top}
+
+    # A rejected batch may already have changed the backend. Never combine its
+    # replacement text with a score from the superseded vector.
+    with pytest.raises(RuntimeError, match="Vector dim mismatch"):
+        idx.upsert([
+            EmbeddedChunk("exact", [0.0, 1.0], "replacement", {}),
+            EmbeddedChunk("invalid", [1.0], "invalid", {}),
+        ], skip_existing=False)
+    assert idx.query([1.0, 0.0], top_k=1)[0].chunk_id == "mid"
+
+    def interrupted():
+        yield "mid"
+        raise OSError("read failed")
+
+    with pytest.raises(OSError, match="read failed"):
+        idx.delete(interrupted())
+    assert [r.chunk_id for r in idx.query([1.0, 0.0])] == ["exact", "far"]
 
 
 def test_index_backend_local_roundtrip_and_query(tmp_path):

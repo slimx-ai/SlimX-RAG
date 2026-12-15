@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import json
 import math
-from collections.abc import Iterable
+from collections.abc import Collection, Iterable
 from pathlib import Path
 
 import numpy as np
@@ -33,8 +33,6 @@ class LocalJsonlIndexBackend(IndexBackend):
     Production note: this won't scale to huge corpora; it's a good stepping stone before FAISS/Qdrant/pgvector.
     """
 
-    # The local backend holds every vector in memory, so retrieval-time metadata scoping
-    # (workspace_id/document_ids) can be served by over-fetch + Python filter (see retriever).
     supports_inmemory_scope_filter = True
 
     def __init__(
@@ -122,9 +120,8 @@ class LocalJsonlIndexBackend(IndexBackend):
         for cid in chunk_ids:
             if cid in self._items:
                 del self._items[cid]
+                self._dirty = True
                 deleted += 1
-        if deleted:
-            self._dirty = True
         if not self._items:
             self._dim = None
         return deleted
@@ -145,9 +142,8 @@ class LocalJsonlIndexBackend(IndexBackend):
             md = self._apply_metadata_whitelist(dict(it.metadata))
             n = _norm(vec)
             self._items[cid] = (vec, n, it.text, md)
-            written += 1
-        if written:
             self._dirty = True
+            written += 1
         return written
 
     def get_chunks(self, chunk_ids: Iterable[str]) -> list[SearchResult]:
@@ -167,10 +163,12 @@ class LocalJsonlIndexBackend(IndexBackend):
         for cid, (_vec, _norm, txt, md) in self._items.items():
             yield cid, txt, md
 
-    def query(self, query_vector: list[float], *, top_k: int | None = None) -> list[SearchResult]:
+    def _check_query(self, query_vector: list[float]) -> None:
         if self._dim is not None and len(query_vector) != self._dim:
             raise RuntimeError(f"Query vector dim {len(query_vector)} does not match index dim {self._dim}")
 
+    def query(self, query_vector: list[float], *, top_k: int | None = None) -> list[SearchResult]:
+        self._check_query(query_vector)
         k = int(top_k or self.settings.top_k)
         if self._dirty:
             self._rebuild_matrix()
@@ -178,27 +176,48 @@ class LocalJsonlIndexBackend(IndexBackend):
             return []
 
         assert self._matrix is not None and self._mnorms is not None
+        return self._rank(self._cids, self._scores(query_vector, self._matrix, self._mnorms), k)
+
+    def query_subset(
+        self, query_vector: list[float], chunk_ids: Collection[str], *, top_k: int
+    ) -> list[SearchResult]:
+        self._check_query(query_vector)
+        if not chunk_ids:
+            return []
+        if len(chunk_ids) == len(self) and self._items.keys() == set(chunk_ids):
+            return self.query(query_vector, top_k=top_k)
+        # Bound temporary matrix memory on broad scopes. Neither a membership
+        # decision nor a partial vector cache survives the current request.
+        ids = list(chunk_ids)
+        scores = np.empty(len(ids), dtype=np.float64)
+        block = 4096
+        for start in range(0, len(ids), block):
+            matrix = np.asarray([self._items[c][0] for c in ids[start : start + block]], dtype=np.float64)
+            scores[start : start + block] = self._scores(query_vector, matrix, np.linalg.norm(matrix, axis=1))
+        return self._rank(ids, scores, top_k)
+
+    @staticmethod
+    def _scores(query_vector: list[float], matrix: np.ndarray, norms: np.ndarray) -> np.ndarray:
         q = np.asarray(query_vector, dtype=np.float64)
         qn = float(np.linalg.norm(q))
         if qn <= 0.0:
-            scores = np.zeros(len(self._cids), dtype=np.float64)
-        else:
-            denom = self._mnorms * qn
-            dots = self._matrix @ q
-            scores = np.divide(dots, denom, out=np.zeros_like(dots), where=denom > 0.0)
+            return np.zeros(len(matrix), dtype=np.float64)
+        denom = norms * qn
+        dots = matrix @ q
+        return np.divide(dots, denom, out=np.zeros_like(dots), where=denom > 0.0)
 
+    def _rank(self, ids: list[str], scores: np.ndarray, k: int) -> list[SearchResult]:
         # Rank by score descending, then chunk_id ascending — identical to the shared
         # _sort_results contract, but via lexsort so we only materialize the top-k results
         # instead of one SearchResult per indexed chunk.
-        cids = np.asarray(self._cids)
+        cids = np.asarray(ids)
         order = np.lexsort((cids, -scores))[:k]
-        scores_list = scores.tolist()
         return [
             SearchResult(
-                chunk_id=self._cids[i],
-                score=float(scores_list[i]),
-                text=self._items[self._cids[i]][2],
-                metadata=self._items[self._cids[i]][3],
+                chunk_id=ids[i],
+                score=float(scores[i]),
+                text=self._items[ids[i]][2],
+                metadata=self._items[ids[i]][3],
             )
             for i in order.tolist()
         ]

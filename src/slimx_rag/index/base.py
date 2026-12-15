@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from collections.abc import Iterable
+from collections.abc import Collection, Iterable
 from pathlib import Path
 
 from slimx_rag.embed import EmbeddedChunk
@@ -98,6 +98,15 @@ class IndexBackend(ABC):
     @abstractmethod
     def query(self, query_vector: list[float], *, top_k: int | None = None) -> list[SearchResult]:
         """Return top-k most similar chunks."""
+
+    def query_subset(
+        self, query_vector: list[float], chunk_ids: Collection[str], *, top_k: int
+    ) -> list[SearchResult]:
+        """Exact search on an enumerable backend. Backends may avoid scoring excluded vectors."""
+        if not self.supports_inmemory_scope_filter:
+            raise NotImplementedError("This backend cannot search a subset")
+        ranked = self.query(query_vector, top_k=len(self) or top_k)
+        return [r for r in ranked if r.chunk_id in chunk_ids][:top_k]
 
     def set_embed_config(self, embed: EmbedSettings, *, dimension: int | None = None) -> None:
         """Persist embedding configuration used to produce vectors.
