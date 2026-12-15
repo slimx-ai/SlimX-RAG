@@ -6,6 +6,7 @@ from collections.abc import Collection, Iterable
 from pathlib import Path
 
 import numpy as np
+from pydantic_core import to_json
 
 from slimx_rag.embed import EmbeddedChunk
 from slimx_rag.settings import IndexSettings
@@ -105,11 +106,11 @@ class LocalJsonlIndexBackend(IndexBackend):
 
     def save(self) -> None:
         # deterministic order for reproducible builds
-        items_sorted = sorted(self._items.items(), key=lambda kv: kv[0])
+        items_sorted = sorted(self._items.items())
         _atomic_write_lines(
             self.index_path,
             (
-                json.dumps({"chunk_id": cid, "vector": vec, "text": txt, "metadata": md}, ensure_ascii=False) + "\n"
+                to_json({"chunk_id": cid, "vector": vec, "text": txt, "metadata": md}).decode("utf-8") + "\n"
                 for cid, (vec, _n, txt, md) in items_sorted
             ),
         )

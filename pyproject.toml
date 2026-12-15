@@ -16,6 +16,7 @@ dependencies = [
   "tqdm>=4.66",
   # Avoid yanked numpy 2.4.0 pulled transitively in some environments
   "numpy<2.4.0",
+  "pydantic-core>=2.20,<3",
 ]
 
 [project.optional-dependencies]
