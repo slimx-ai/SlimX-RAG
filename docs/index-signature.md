@@ -160,7 +160,9 @@ On POSIX filesystems, the service flushes undo files and the marker before mutat
 then flushes changed files, deletion records and directories before acknowledging
 commit. Keep the original paths and regular files. Do not redirect recovery artifacts
 with symlinks. The filesystem and storage device must honor file and directory fsync.
-This ordering does not establish hardware power-loss safety. For HTTP 503
+Precreate parent directories on their intended mounts. First-use creation does not
+flush the entire chain of ancestor directories. This ordering does not establish
+hardware power-loss safety. For HTTP 503
 `index_storage_full`, restore free blocks, inodes or quota and retry. Keep the ledger.
 
 After an interruption the next service corpus access, including `/ready`, restores the

@@ -9,7 +9,7 @@ This folder contains SlimX-RAG's **index backends** (vector storage + similarity
 - Qdrant
 - PostgreSQL + pgvector
 
-Switching backend should be a **settings change**, not a code change.
+A settings change selects an adapter. See [service limits](#scoped-service-storage-decision) before moving data.
 
 ---
 
@@ -263,6 +263,35 @@ class MyBackend(IndexBackend):
 ```
 
 ---
+
+## Scoped service storage decision
+
+Keep fixed-volume local JSONL for scoped HTTP service. Under the corpus lease,
+enumerate metadata once, score only eligible vectors and compute BM25 statistics
+inside that same scope. A small subset of a large corpus uses its own temporary
+lexical index. Eligibility is checked again before returning content.
+
+| Capability | Local JSONL | pgvector | Qdrant |
+| --- | --- | --- | --- |
+| Scoped dense and BM25 service retrieval | Exact | Rejected | Rejected |
+| Store-level filtering before ranking | In memory | SQL predicate | Payload filter |
+| Publication and deletion ledger | Shared lease and durable undo on supported storage | DB vectors and separate file state | Collection and separate file state |
+| Backup unit | Drained full volume including hidden files | Consistent DB and files | Consistent collection and files |
+
+In isolated replacement tests on PostgreSQL with pgvector and embedded Qdrant,
+interruption before state save left an untracked vector that survived deletion.
+Neither adapter qualifies for fenced deletion. Do not copy a live index or switch
+backends in place. A future migration needs atomic revision and retirement semantics,
+scoped lexical parity and tested restore. For rollback, retain the entire current
+volume and a compatible engine. See [recovery](../../../docs/index-signature.md).
+
+A synthetic single-CPU comparison with 100,000 short 32-dimensional chunks and
+three eligible documents reduced warm read p95 from 661 to 66 ms. This measures
+retrieval without model inference. Metadata scans and file rewrites remain linear.
+A single replacement still wrote about 73 MB and blocked readers. Peak process
+memory was 790 MiB versus 458 MiB at 10,000 chunks. Linear extrapolation exceeds
+4 GiB at a million chunks, beyond the experiment budget. These are measurements
+of one fixture, not capacity guarantees for full embeddings or concurrent loads.
 
 ## Backend-specific notes
 
