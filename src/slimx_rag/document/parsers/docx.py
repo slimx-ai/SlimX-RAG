@@ -11,9 +11,10 @@ from __future__ import annotations
 import posixpath
 import re
 import xml.etree.ElementTree as ET
-from collections.abc import Iterable, Iterator
+from collections.abc import Iterator
 from importlib.metadata import PackageNotFoundError, version
 from io import BytesIO
+from typing import Any
 from zipfile import BadZipFile, ZipFile
 
 from ..model import DocumentSource, ElementType, PageType, ParsedDocument, ParsedElement, ParsedPage
@@ -21,7 +22,7 @@ from ..parser import DocumentParseError
 from ..structure import detect_source_type
 
 PARSER_NAME = "native-docx"
-PARSER_VERSION = "2"
+PARSER_VERSION = "3"
 
 _W = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
 _HEADING_LEVEL = re.compile(r"heading\s*(\d)", re.IGNORECASE)
@@ -69,46 +70,101 @@ def _style_to_element(style_name: str | None) -> tuple[ElementType, int | None]:
     return ElementType.PARAGRAPH, None
 
 
-def _note_parts(runs: Iterable[ET.Element], name: str) -> Iterator[ET.Element]:
-    # Only direct run formatting is available in both readers.
-    for run in runs:
-        hidden = run.find(f"{{{_W}}}rPr/{{{_W}}}vanish")
-        if hidden is None or hidden.get(f"{{{_W}}}val", "").lower() in {"0", "false", "off"}:
-            yield from run.findall(f"{{{_W}}}{name}")
+_WQ = f"{{{_W}}}"
+_WRAPPERS = {_WQ + tag for tag in ("hyperlink", "sdt", "sdtContent", "ins", "moveTo", "smartTag", "fldSimple")}
 
 
-def _footnotes(archive: ZipFile) -> dict[str, str]:
+def _content(parent: ET.Element, *names: str) -> Iterator[Any]:
+    # Walk both python-docx typed XML nodes and ElementTree elements. A descendant search also enters deleted
+    # revisions, drawings, text boxes and the properties of content controls.
+    tags = {_WQ + name for name in names}
+    stack = list(reversed(list(parent)))
+    while stack:
+        node = stack.pop()
+        if node.tag in tags:
+            yield node
+        elif node.tag in _WRAPPERS or (names == ("p",) and node.tag in {_WQ + "tbl", _WQ + "tr", _WQ + "tc"}):
+            stack.extend(reversed(list(node)))
+
+
+def _part(archive: ZipFile, kind: str) -> ET.Element:
     rels = "word/_rels/document.xml.rels"
-    if rels not in archive.namelist():
-        return {}
-    for rel in ET.fromstring(archive.read(rels)):
-        if rel.get("Type") != "http://schemas.openxmlformats.org/officeDocument/2006/relationships/footnotes":
-            continue
-        if rel.get("TargetMode", "Internal") != "Internal":
-            continue
-        path = posixpath.normpath(posixpath.join("/word", rel.attrib["Target"])).lstrip("/")
-        root = ET.fromstring(archive.read(path))
-        return {
-            note.attrib[f"{{{_W}}}id"]: " ".join(
-                "".join(t.text or "" for t in _note_parts(p.iter(f"{{{_W}}}r"), "t"))
-                for p in note.iter(f"{{{_W}}}p")
-            ).strip()
-            for note in root.findall(f"{{{_W}}}footnote")
-            if note.get(f"{{{_W}}}type", "normal") == "normal"
+    if rels in archive.namelist():
+        for rel in ET.fromstring(archive.read(rels)):
+            if rel.get("Type") != f"http://schemas.openxmlformats.org/officeDocument/2006/relationships/{kind}":
+                continue
+            if rel.get("TargetMode", "Internal") == "Internal":
+                path = posixpath.normpath(posixpath.join("/word", rel.attrib["Target"])).lstrip("/")
+                return ET.fromstring(archive.read(path))
+    return ET.Element(kind)
+
+
+def _value(node: ET.Element | None) -> str:
+    return node.get(_WQ + "val", "") if node is not None else ""
+
+
+def _on(node: ET.Element | None) -> bool:
+    return node is not None and _value(node).lower() not in {"0", "false", "off"}
+
+
+class _WordText:
+    """One visible-text policy for paragraphs, cells and footnotes in both readers."""
+
+    def __init__(self, archive: ZipFile):
+        styles = _part(archive, "styles")
+        self.styles = {s.get(_WQ + "styleId"): s for s in styles.findall(_WQ + "style")}
+        self.defaults = {
+            s.get(_WQ + "type"): key for key, s in self.styles.items() if s.get(_WQ + "default") in {"1", "true"}
         }
-    return {}
+        self.hidden = _on(styles.find(f"{_WQ}docDefaults/{_WQ}rPrDefault/{_WQ}rPr/{_WQ}vanish"))
+        self.notes: dict[str, str] = {}
+        for note in _part(archive, "footnotes").findall(_WQ + "footnote"):
+            if note.get(_WQ + "type", "normal") == "normal":
+                self.notes[note.attrib[_WQ + "id"]] = " ".join(
+                    self.paragraph(p, in_note=True) for p in _content(note, "p")
+                ).strip()
 
+    def _hidden(self, style: ET.Element | None, kind: str, hidden: bool) -> bool:
+        key = _value(style) or self.defaults.get(kind)
+        seen = set()
+        while key and key in self.styles:
+            if key in seen:
+                raise DocumentParseError("Cyclic DOCX style inheritance")
+            seen.add(key)
+            node = self.styles[key]
+            # In styles vanish toggles visibility. A direct run setting is absolute.
+            hidden ^= _on(node.find(f"{_WQ}rPr/{_WQ}vanish"))
+            key = _value(node.find(_WQ + "basedOn"))
+        return hidden
 
-def _with_notes(text: str, paragraph: ET.Element, notes: dict[str, str]) -> str:
-    for ref in _note_parts(paragraph.findall(f"{{{_W}}}r"), "footnoteReference"):
-        key = ref.get(f"{{{_W}}}id", "")
-        note = notes.get(key)
-        if note is None:
-            raise DocumentParseError("Unresolved DOCX footnote")
-        if note:
-            text += f" [{note}]"
-            notes[key] = ""  # A repeated reference must not amplify a large note.
-    return text.strip()
+    def paragraph(self, p: ET.Element, *, in_note: bool = False) -> str:
+        hidden = self._hidden(p.find(f"{_WQ}pPr/{_WQ}pStyle"), "paragraph", self.hidden)
+        parts, notes = [], []
+        for run in _content(p, "r"):
+            direct = run.find(f"{_WQ}rPr/{_WQ}vanish")
+            style = run.find(f"{_WQ}rPr/{_WQ}rStyle")
+            run_hidden = _on(direct) if direct is not None else self._hidden(style, "character", hidden)
+            if run_hidden:
+                continue
+            for node in run:
+                if node.tag == _WQ + "t":
+                    parts.append(node.text or "")
+                elif node.tag == _WQ + "tab":
+                    parts.append("\t")
+                elif node.tag == _WQ + "cr" or (
+                    node.tag == _WQ + "br" and node.get(_WQ + "type", "textWrapping") == "textWrapping"
+                ):
+                    parts.append("\n")
+                elif node.tag == _WQ + "noBreakHyphen":
+                    parts.append("-")
+                elif not in_note and node.tag == _WQ + "footnoteReference":
+                    key = node.get(_WQ + "id", "")
+                    if key not in self.notes:
+                        raise DocumentParseError("Unresolved DOCX footnote")
+                    if self.notes[key]:
+                        notes.append(f" [{self.notes[key]}]")
+                        self.notes[key] = ""  # Bound repeated note amplification.
+        return "".join(parts + notes).strip()
 
 
 class DocxParser:
@@ -143,17 +199,17 @@ class DocxParser:
 
         try:
             with ZipFile(BytesIO(data)) as archive:
-                notes = _footnotes(archive)
+                reader = _WordText(archive)
         except (BadZipFile, KeyError, ET.ParseError) as exc:
-            raise DocumentParseError("Invalid DOCX footnotes") from exc
+            raise DocumentParseError("Invalid DOCX styles or footnotes") from exc
         document = docx.Document(BytesIO(data))
         body = document.element.body
         out: list[tuple[ElementType, int | None, str]] = []
-        for child in body.iterchildren():
+        for child in _content(body, "p", "tbl"):
             tag = child.tag.split("}")[-1]
             if tag == "p":
                 para = Paragraph(child, document)
-                text = _with_notes(para.text, child, notes)
+                text = reader.paragraph(child)
                 if not text:
                     continue
                 style = para.style.name if para.style is not None else None
@@ -162,9 +218,7 @@ class DocxParser:
             elif tag == "tbl":
                 table = Table(child, document)
                 rows_text = [
-                    " | ".join(
-                        "\n".join(_with_notes(p.text, p._p, notes) for p in cell.paragraphs) for cell in row.cells
-                    )
+                    " | ".join("\n".join(reader.paragraph(p) for p in _content(cell._tc, "p")) for cell in row.cells)
                     for row in table.rows
                 ]
                 text = "\n".join(r for r in rows_text if r.strip())
@@ -176,7 +230,7 @@ class DocxParser:
         try:
             with ZipFile(BytesIO(data)) as archive:
                 document_xml = archive.read("word/document.xml")
-                notes = _footnotes(archive)
+                reader = _WordText(archive)
         except (BadZipFile, KeyError, ET.ParseError) as exc:
             raise DocumentParseError("Invalid DOCX file") from exc
         try:
@@ -184,14 +238,11 @@ class DocxParser:
         except ET.ParseError as exc:
             raise DocumentParseError("Malformed DOCX document XML") from exc
 
-        def paragraph_text(p: ET.Element) -> str:
-            return _with_notes("".join(t.text or "" for t in p.iter(f"{{{_W}}}t")), p, notes)
-
         body = root.find(f"{{{_W}}}body")
         out: list[tuple[ElementType, int | None, str]] = []
         if body is None:
             return out
-        for child in list(body):
+        for child in _content(body, "p", "tbl"):
             tag = child.tag.split("}")[-1]
             if tag == "p":
                 style = None
@@ -200,7 +251,7 @@ class DocxParser:
                     pstyle = ppr.find(f"{{{_W}}}pStyle")
                     if pstyle is not None:
                         style = pstyle.get(f"{{{_W}}}val")
-                text = paragraph_text(child)
+                text = reader.paragraph(child)
                 if not text:
                     continue
                 el_type, level = _style_to_element(style)
@@ -210,7 +261,7 @@ class DocxParser:
                 for tr in child.findall(f"{{{_W}}}tr"):
                     cells = []
                     for tc in tr.findall(f"{{{_W}}}tc"):
-                        cells.append("\n".join(paragraph_text(p) for p in tc.iter(f"{{{_W}}}p")))
+                        cells.append("\n".join(reader.paragraph(p) for p in _content(tc, "p")))
                     row_texts.append(" | ".join(cells))
                 text = "\n".join(r for r in row_texts if r.strip())
                 if text:

@@ -202,11 +202,47 @@ def test_docx_footnotes_follow_only_their_referencing_paragraph_or_cell() -> Non
             '<w:footnote w:id="7"><w:p>'
             '<w:r><w:rPr><w:vanish w:val="true"/></w:rPr><w:t>Hidden text</w:t></w:r>'
             '<w:r><w:rPr><w:vanish w:val="off"/></w:rPr><w:t>Excludes VAT</w:t></w:r>'
-            '</w:p></w:footnote>'
-            '</w:footnotes>',
+            "</w:p></w:footnote>"
+            "</w:footnotes>",
         )
     rows = DocxParser()._read_with_zip(buf.getvalue())
     assert [row[2] for row in rows] == ["Limit [Excludes VAT]", "Unit [kg]"]
+
+
+def test_docx_wrapped_references_and_visible_runs_only() -> None:
+    ns = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+    buf = BytesIO()
+    with ZipFile(buf, "w") as archive:
+        archive.writestr(
+            "word/document.xml",
+            f'<w:document xmlns:w="{ns}"><w:body><w:p>'
+            "<w:sdt><w:sdtContent><w:hyperlink><w:r><w:t>Rate</w:t><w:tab/><w:t>15</w:t>"
+            '<w:footnoteReference w:id="1"/></w:r></w:hyperlink></w:sdtContent></w:sdt>'
+            '<w:r><w:rPr><w:rStyle w:val="Child"/></w:rPr><w:t>Old</w:t><w:footnoteReference w:id="9"/></w:r>'
+            '<w:del><w:r><w:t>Removed</w:t><w:footnoteReference w:id="8"/></w:r></w:del></w:p>'
+            '<w:p><w:pPr><w:pStyle w:val="Hidden"/></w:pPr><w:r><w:t>Hidden</w:t></w:r>'
+            '<w:r><w:rPr><w:vanish w:val="0"/></w:rPr><w:t>Visible</w:t></w:r></w:p>'
+            "</w:body></w:document>",
+        )
+        rel = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+        archive.writestr(
+            "word/_rels/document.xml.rels",
+            f'<Relationships><Relationship Type="{rel}/footnotes" Target="notes.xml"/>'
+            f'<Relationship Type="{rel}/styles" Target="styles.xml"/></Relationships>',
+        )
+        archive.writestr(
+            "word/styles.xml",
+            f'<w:styles xmlns:w="{ns}"><w:style w:styleId="Hidden"><w:rPr><w:vanish/></w:rPr></w:style>'
+            '<w:style w:styleId="Child"><w:basedOn w:val="Hidden"/></w:style></w:styles>',
+        )
+        archive.writestr(
+            "word/notes.xml",
+            f'<w:footnotes xmlns:w="{ns}"><w:footnote w:id="1"><w:p>'
+            "<w:r><w:t>Excludes VAT</w:t><w:drawing><w:p><w:r><w:t>Box</w:t></w:r></w:p></w:drawing></w:r>"
+            "<w:del><w:r><w:t>Retracted</w:t></w:r></w:del></w:p></w:footnote></w:footnotes>",
+        )
+    rows = DocxParser()._read_with_zip(buf.getvalue())
+    assert [row[2] for row in rows] == ["Rate\t15 [Excludes VAT]", "Visible"]
 
 
 def test_docx_zip_fallback_preserves_headings_and_tables() -> None:
