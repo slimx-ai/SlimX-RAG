@@ -157,7 +157,8 @@ def test_config_snapshot_holds_instance_lease_against_concurrent_reset(
     old_instance_id = indexed["index_signature"]["index_instance_id"]
     state_read_entered = threading.Event()
     allow_state_read = threading.Event()
-    preflight_complete = threading.Event()
+    reset_started = threading.Event()
+    preflight_started = threading.Event()
     reset_staged = threading.Event()
     original_state_load = appmod.IndexState.load
     original_get_embedder = appmod.get_cached_embedder
@@ -169,10 +170,13 @@ def test_config_snapshot_holds_instance_lease_against_concurrent_reset(
             raise TimeoutError("test did not release config state read")
         return original_state_load(path)
 
+    def start_reset():
+        reset_started.set()
+        return appmod.set_embedding(appmod.EmbeddingConfigRequest(dim=8), None)
+
     def observed_preflight(settings: object):
-        embedder = original_get_embedder(settings)
-        preflight_complete.set()
-        return embedder
+        preflight_started.set()
+        return original_get_embedder(settings)
 
     def observed_stage(path: Path, backup: Path) -> None:
         reset_staged.set()
@@ -185,20 +189,18 @@ def test_config_snapshot_holds_instance_lease_against_concurrent_reset(
     with ThreadPoolExecutor(max_workers=2) as executor:
         config_future = executor.submit(appmod.config, None)
         assert state_read_entered.wait(timeout=5)
-        reset_future = executor.submit(
-            appmod.set_embedding,
-            appmod.EmbeddingConfigRequest(dim=8),
-            None,
-        )
-        assert preflight_complete.wait(timeout=5)
-        assert not reset_staged.wait(timeout=0.1)
+        reset_future = executor.submit(start_reset)
+        assert reset_started.wait(timeout=5)
+        # Even model selection needs a consistent snapshot of the generation and override.
+        assert not preflight_started.wait(timeout=0.1)
+        assert not reset_staged.is_set()
         allow_state_read.set()
         config_body = config_future.result(timeout=5)
         reset_body = reset_future.result(timeout=5)
 
     assert config_body["index_signature"]["index_instance_id"] == old_instance_id
     assert reset_body["index_signature"]["index_instance_id"] != old_instance_id
-    assert reset_staged.is_set()
+    assert preflight_started.is_set() and reset_staged.is_set()
 
 
 def test_index_rejects_pre_reset_embedding_snapshot(ingest_client: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -636,26 +638,46 @@ def test_scoped_retrieve_on_unsupported_backend_returns_400(
 
 
 # --- admin: set embedding + reset index -------------------------------------------
-def test_set_embedding_resets_index_and_persists(ingest_client: TestClient) -> None:
+def test_set_embedding_resets_index_and_persists(ingest_client: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:
     indexed = ingest_client.post(
         "/api/index", json={"workspace_id": "ws1", "document_id": "d1", "text": "alpha beta gamma"}
     ).json()
     previous_instance_id = indexed["index_signature"]["index_instance_id"]
     assert "alpha" in _texts(ingest_client.post("/api/retrieve", json={"question": "alpha", "top_k": 5}).json())
 
-    res = ingest_client.post("/api/admin/embedding", json={"provider": "hash", "dim": 16, "device": "cuda"})
+    # Device placement, an inactive model name and a repeated setting are not new vector spaces.
+    path = Path(os.environ["RAG_INDEX_PATH"]).parent
+    before = {p.name: p.read_bytes() for p in path.iterdir() if p.is_file()}
+    for same in ({"device": "cpu:0"}, {"model": "ignored"}, {"provider": "hash", "dim": 16}, {}):
+        unchanged = ingest_client.post("/api/admin/embedding", json=same)
+        assert unchanged.status_code == 409, same
+        assert unchanged.json()["detail"]["code"] == "embedding_space_unchanged"
+    assert before == {p.name: p.read_bytes() for p in path.iterdir() if p.is_file()}
+    assert "alpha" in _texts(ingest_client.post("/api/retrieve", json={"question": "alpha"}).json())
+
+    change = {"dim": 32, "device": "cpu", "expected_index_instance_id": previous_instance_id}
+    res = ingest_client.post("/api/admin/embedding", json=change)
     assert res.status_code == 200
     body = res.json()
     assert body["index_reset"] is True
-    assert body["embed"]["device"] == "cuda"
+    assert body["embed"]["device"] == "cpu"
     assert body["index_signature"]["index_instance_id"] != previous_instance_id
 
     # The choice persists (read back via /api/config) and the index was discarded: a fresh
     # ingest rebuilds from scratch, so the old document is gone.
-    assert ingest_client.get("/api/config").json()["embed"]["device"] == "cuda"
+    assert ingest_client.get("/api/config").json()["embed"]["device"] == "cpu"
     ingest_client.post("/api/index", json={"workspace_id": "ws1", "document_id": "d2", "text": "omega omega"})
     after = _texts(ingest_client.post("/api/retrieve", json={"question": "x", "top_k": 50}).json())
     assert "omega" in after and "alpha" not in after
+    import importlib
+
+    server = importlib.import_module("slimx_rag.server.app")
+    with monkeypatch.context() as patch:
+        patch.setattr(server, "get_cached_embedder", lambda _: pytest.fail("stale preflight"))
+        for expected in (previous_instance_id, None):
+            stale = ingest_client.post("/api/admin/embedding", json={"dim": 64, "expected_index_instance_id": expected})
+            assert stale.status_code == 409 and stale.json()["detail"]["code"] == "index_generation_changed"
+    assert "omega" in _texts(ingest_client.post("/api/retrieve", json={"question": "omega"}).json())
 
 
 def test_remote_embedding_reset_is_rejected_without_mutating_corpus_or_identity(

@@ -58,7 +58,7 @@ def test_device_change_keeps_the_switched_models_persisted_revision(
     )
     assert res.status_code == 200, res.text
     assert _override()["revision"] == _OTHER_REVISION
-    # Step 2 (ControlRoom's flow, which cannot send hf_revision): a device change.
+    # Step 2: initialize placement while the volume is still empty.
     res = client.post("/api/admin/embedding", json={"device": "cpu"})
     assert res.status_code == 200, res.text
     assert _override()["revision"] == _OTHER_REVISION, "the switched model's revision must survive the rewrite"
@@ -66,8 +66,10 @@ def test_device_change_keeps_the_switched_models_persisted_revision(
     assert settings.hf_model == "org/other-model" and settings.revision == _OTHER_REVISION
     assert settings.device == "cpu"
     assert client.get("/ready").status_code == 200
-    # A prefix-only change keeps it as well.
+    # Repeating the current settings must not rotate even an empty generation.
     res = client.post("/api/admin/embedding", json={"device": "cpu", "dim": 32})
+    assert res.status_code == 409 and _override()["revision"] == _OTHER_REVISION
+    res = client.post("/api/admin/embedding", json={"dim": 64})
     assert res.status_code == 200 and _override()["revision"] == _OTHER_REVISION
 
 
