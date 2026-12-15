@@ -877,3 +877,16 @@ def test_retired_identity_blocks_mixed_restore(client: TestClient, restore: str)
     assert client.get("/ready").status_code == 503
     assert client.post("/api/retrieve", json=_QUERY).status_code == 503
     assert client.get("/api/documents/a/chunks?workspace_id=w").status_code == 503
+
+
+def test_restore_without_format_fence_cannot_reopen_retired_generation(client: TestClient):
+    assert _index(client, "w", "a", "Retained quokka").status_code == 200
+    marker = server._index_instance_id_path()
+    unfenced = marker.read_bytes()
+    assert client.delete("/api/documents/never-indexed?workspace_id=w").status_code == 200
+    fenced = marker.read_bytes()
+    marker.write_bytes(unfenced)
+    assert client.get("/ready").status_code == 503
+    marker.write_bytes(fenced)
+    assert _retrieve(client, "quokka", workspace_id="w") == [("w", "a")]
+    assert _index(client, "w", "never-indexed", "Stale retry").status_code == 409
