@@ -18,7 +18,7 @@ ARG SOURCE_REVISION=unknown
 ARG VERSION=0.3.0
 ARG RAG_HF_MODEL=sentence-transformers/all-MiniLM-L6-v2
 ARG RAG_HF_REVISION=c9745ed1d9f207416be6d2e6f8de32d1f16199bf
-ARG TORCH_CUDA_INDEX=https://download.pytorch.org/whl/cu124
+ARG TORCH_CUDA_INDEX=https://download.pytorch.org/whl/cu126
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
@@ -36,7 +36,7 @@ COPY src ./src
 RUN uv sync --frozen --no-dev --no-editable \
       --extra demo --extra openai --extra qdrant --extra hf --extra doc --extra answer \
   && uv pip install --python /app/.venv/bin/python --reinstall-package torch \
-       --index-url ${TORCH_CUDA_INDEX} "torch==2.7.1+cu124" \
+       --index-url ${TORCH_CUDA_INDEX} "torch==2.7.1+cu126" \
   && /app/.venv/bin/python -c "import torch; assert torch.version.cuda, torch.__version__; print('torch', torch.__version__)" \
   && /app/.venv/bin/python -c "import pypdf, docx, sentence_transformers, slimx, fastapi"
 ENV PATH=/app/.venv/bin:$PATH
@@ -50,7 +50,8 @@ root = pathlib.Path(os.environ["HF_HOME"]) / "hub" / ("models--" + model.replace
 snapshots = sorted(p.name for p in root.iterdir())
 assert snapshots == [revision], f"baked snapshots {snapshots} != pinned revision {revision}"
 PY
-ENV HF_HUB_OFFLINE=1 \
+ENV RAG_EMBED_DEVICE=cuda \
+    HF_HUB_OFFLINE=1 \
     TRANSFORMERS_OFFLINE=1 \
     TOKENIZERS_PARALLELISM=false
 
