@@ -67,10 +67,11 @@ from slimx_rag.settings import (
 from slimx_rag.utils.commons import _atomic_write_text
 from slimx_rag.version import get_engine_version
 
-# Bounded limits for the file-indexing endpoint (all tunable via env).
+# Limits for file indexing and its optional response text.
 MAX_FILE_BYTES = int(os.getenv("RAG_MAX_FILE_BYTES", str(25 * 1024 * 1024)))
 MAX_ELEMENTS = int(os.getenv("RAG_MAX_ELEMENTS", "20000"))
 MAX_TEXT_CHARS = int(os.getenv("RAG_MAX_TEXT_CHARS", str(MAX_FILE_BYTES)))
+MAX_READER_BYTES = 4 * 1024 * 1024
 logger = logging.getLogger(__name__)
 
 
@@ -1976,6 +1977,7 @@ def index_file_endpoint(
     mime_type: str | None = Form(default=None),
     title: str | None = Form(default=None),
     authorization: str | None = Header(default=None),
+    include_reader_text: bool = Form(default=False),
 ) -> dict[str, Any]:
     """Index an ORIGINAL file page-aware: parse -> structured chunk -> embed -> index.
 
@@ -2072,7 +2074,7 @@ def index_file_endpoint(
     model = embed_settings.hf_model if embed_settings.provider == "hf" else embed_settings.model
     index_signature = signature.to_dict()
     parent_count = len({str(d.metadata["parent_id"]) for d in docs})
-    return {
+    response = {
         "status": "ready",
         "document_id": document_id,
         "doc_id": doc_id,
@@ -2099,6 +2101,12 @@ def index_file_endpoint(
         "index_build_receipt": build_receipt.to_dict(),
         "document_pipeline": pipeline,
     }
+    if include_reader_text is True and parsed.source_type == "docx":
+        # The DOCX parser already joins the visible elements and referenced footnotes in order.
+        text = parsed.pages[0].text
+        if len(text) <= min(MAX_TEXT_CHARS, MAX_READER_BYTES) and len(text.encode("utf-8")) <= MAX_READER_BYTES:
+            response["reader_text"] = text
+    return response
 
 
 def _publish_document(
