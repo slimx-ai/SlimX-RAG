@@ -242,3 +242,71 @@ def test_embed_chunks_uses_document_path_hash() -> None:
     assert len(out) == 1
     assert len(out[0].vector) == 8
     assert out[0].chunk_id == "c1"
+
+
+def test_concurrent_first_load_is_shared_and_failure_is_not_cached(monkeypatch: pytest.MonkeyPatch) -> None:
+    started, release, duplicate = Event(), Event(), Event()
+    calls = []
+
+    class Loading(_FakeST):
+        def __init__(self, *args, **kwargs):
+            calls.append(1)
+            if len(calls) == 1:
+                raise RuntimeError("cold load")
+            if len(calls) == 2:
+                started.set()
+                assert release.wait(5)
+            else:
+                duplicate.set()
+            super().__init__(*args, **kwargs)
+
+    _install(monkeypatch, Loading)
+    settings = EmbedSettings(provider="hf", hf_model="cold")
+    with pytest.raises(RuntimeError, match="cold load"):
+        get_cached_embedder(settings)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(get_cached_embedder, settings)
+        assert started.wait(5)
+        second = pool.submit(get_cached_embedder, settings)
+        duplicate.wait(0.1)
+        release.set()
+        assert first.result() is second.result()
+    assert len(calls) == 2
+    reset_embedder_cache()
+
+
+def test_long_dense_query_preserves_both_ends_and_counts_query_prefix(monkeypatch: pytest.MonkeyPatch) -> None:
+    _install(monkeypatch, _FakeST)
+    model = make_embedder(EmbedSettings(provider="hf", hf_model="m", query_prefix="question: "))
+    fits = "policy " * 126 + "approved"
+    model.embed_query(fits)
+    assert _FakeST.last_inputs == ["question: " + fits]
+    query = "budget " + "policy " * 126 + "rejected"
+    model.embed_query(query)
+    sent = _FakeST.last_inputs[0]
+    assert len(sent.split()) <= 128 and sent.startswith("question: budget ") and sent.endswith(" rejected")
+    _, usage = model.embed_query_with_usage(query)
+    assert usage["query_tokens"] == 129 and usage["query_truncated"] is True
+    assert usage["query_tokens_used"] <= 128
+
+
+def test_cuda_runtime_failure_holds_encoder_without_retry(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls = []
+
+    class BrokenCuda(_FakeST):
+        device = "cuda:0"
+
+        def encode(self, texts, **_kwargs):
+            calls.append(1)
+            raise RuntimeError("CUDA error")
+
+    _install(monkeypatch, BrokenCuda)
+    settings = EmbedSettings(provider="hf", device="cuda", retries=3, retry_backoff_s=0.001)
+    model = get_cached_embedder(settings)
+    docs = [Document(page_content="test", metadata={"chunk_id": "id"})]
+    with pytest.raises(RuntimeError):
+        list(embed_chunks(docs, settings=settings, embedder=model))
+    with pytest.raises(RuntimeError):
+        model.embed_query("test")
+    assert calls == [1]
+    reset_embedder_cache()

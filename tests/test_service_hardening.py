@@ -900,3 +900,40 @@ def test_restore_without_format_fence_cannot_reopen_retired_generation(client: T
     marker.write_bytes(fenced)
     assert _retrieve(client, "quokka", workspace_id="w") == [("w", "a")]
     assert _index(client, "w", "never-indexed", "Stale retry").status_code == 409
+
+
+def test_waiting_query_runs_before_large_write_finishes(client, monkeypatch):
+    assert _index(client, "w", "a", "original quokka").status_code == 200
+    model = server.get_cached_embedder(server._embed_settings())
+    started, waiting = threading.Event(), threading.Event()
+    calls = []
+    encode = model.embed_documents
+    query = model.embed_query
+    wait = server._embeddings.condition.wait
+
+    def documents(texts):
+        calls.append(len(texts))
+        if not started.is_set():
+            started.set()
+            assert waiting.wait(5)
+        return encode(texts)
+
+    def observe(timeout):
+        waiting.set()
+        return wait(timeout)
+
+    def read(text):
+        calls.append("query")
+        return query(text)
+
+    monkeypatch.setattr(server._embeddings.condition, "wait", observe)
+    monkeypatch.setattr(model, "embed_documents", documents)
+    monkeypatch.setattr(model, "embed_query", read)
+    with ThreadPoolExecutor(2) as pool:
+        write = pool.submit(_index, client, "w", "a", "new quokka " * 1300)
+        assert started.wait(5)
+        read_back = pool.submit(client.post, "/api/retrieve", json=_QUERY)
+        assert write.result(timeout=10).status_code == 200
+        assert read_back.result(timeout=10).status_code == 200
+    assert calls[:2] == [1, "query"]
+    assert len(calls) > 2

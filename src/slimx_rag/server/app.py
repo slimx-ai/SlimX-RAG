@@ -8,6 +8,7 @@ import os
 import secrets
 import threading
 import time
+from collections import deque
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
@@ -23,6 +24,7 @@ from slimx_rag.chunk import TokenCounter, chunk_parsed_document
 from slimx_rag.core.hashing import content_hash, path_id
 from slimx_rag.document import DocumentError, DocumentSource, ParsedDocument, parse_document
 from slimx_rag.embed import EmbeddedChunk, Embedder, embed_chunks, get_cached_embedder, make_token_counter
+from slimx_rag.embed.embedder import EmbeddingDeviceFault
 from slimx_rag.eval import load_eval_cases, run_eval
 from slimx_rag.index import (
     INDEX_BUILD_RECEIPT_FILENAME,
@@ -693,6 +695,8 @@ def _service_failure(exc: Exception) -> HTTPException:
     message = str(exc)
     if isinstance(exc, HTTPException):
         return exc
+    if isinstance(exc, EmbeddingDeviceFault):
+        return HTTPException(503, detail={"code": "embedding_device_fault", "retryable": False})
     if isinstance(exc, EmbedConfigError):
         # The same reason /ready reports: the embedding configuration must never be used.
         return HTTPException(
@@ -754,11 +758,62 @@ def _embedder_or_503(embed_settings: EmbedSettings) -> Embedder:
         ) from exc
 
 
+class _EmbeddingQueue:
+    """One encoder, FIFO in each lane. Alternate lanes whenever both have work."""
+
+    def __init__(self) -> None:
+        self.condition = threading.Condition()
+        self.readers: deque[object] = deque()
+        self.writers: deque[object] = deque()
+        self.preferred = self.readers
+        self.busy = False
+
+    @contextmanager
+    def turn(self, *, write: bool = False) -> Iterator[None]:
+        queue = self.writers if write else self.readers
+        ticket = object()
+
+        def ready() -> bool:
+            return not self.busy and (not self.preferred or self.preferred is queue) and queue[0] is ticket
+
+        with self.condition:
+            if len(queue) >= 32:
+                raise HTTPException(503, detail={"code": "embedding_queue_full", "retryable": True})
+            queue.append(ticket)
+            try:
+                if not self.condition.wait_for(ready, timeout=60):
+                    raise HTTPException(503, detail={"code": "embedding_queue_timeout", "retryable": True})
+            except BaseException:
+                queue.remove(ticket)
+                self.condition.notify_all()
+                raise
+            queue.popleft()
+            self.busy = True
+            self.preferred = self.readers if write else self.writers
+        try:
+            yield
+        finally:
+            with self.condition:
+                self.busy = False
+                self.condition.notify_all()
+
+
+_embeddings = _EmbeddingQueue()
+
+
 def _embed_or_503(docs: list[Document], *, embed_settings: EmbedSettings, embedder: Embedder) -> list[EmbeddedChunk]:
-    """Embed under the embed lock; a provider/model failure is a structured, retryable 503."""
+    """Yield the encoder between local batches. Publish only the entire document."""
     try:
-        with _embed_lock:
-            return list(embed_chunks(iter(docs), settings=embed_settings, embedder=embedder))
+        items: list[EmbeddedChunk] = []
+        start = 0
+        while start < len(docs):
+            size = embed_settings.batch_size
+            if embed_settings.provider != "openai":
+                size = min(size, 1 if start == 0 else 2)
+            with _embeddings.turn(write=True):
+                items.extend(embed_chunks(docs[start : start + size], settings=embed_settings, embedder=embedder))
+            start += size
+        return items
     except HTTPException:
         raise
     except Exception as exc:  # noqa: BLE001 — hf/openai failures must not surface as bare 500s
@@ -844,10 +899,6 @@ app = FastAPI(title="SlimX-RAG Research Demo", version=get_engine_version())
 # external CLI rebuild). A single reentrant lock guards both the cached backend's in-memory
 # state and the read-modify-write ingest path, so reads never observe a half-applied write.
 _index_lock = threading.RLock()
-# A SEPARATE lock for embedding so embed work never blocks (or is blocked by) index
-# reads/writes. Embedding is the expensive step; keeping it off the index lock lets a
-# write's embedding run while reads proceed, while still serializing model use for safety.
-_embed_lock = threading.Lock()
 _backend: IndexBackend | None = None
 _backend_token: tuple[object, ...] | None = None
 # BM25 lexical sidecar, rebuilt when the index file changes (keyed by the same token).
@@ -1121,6 +1172,8 @@ def ready(authorization: str | None = Header(default=None)) -> JSONResponse:
             # 3. The embedder/tokenizer must initialize for deep readiness.
             try:
                 embedder = get_cached_embedder(embed_settings)
+                if getattr(embedder, "device_fault", False):
+                    return not_ready("embedding_device_fault")
                 embed_dim = embedder.dim
                 signature_token_counter = embedder.token_counter()
             except EmbedConfigError as exc:
@@ -1174,6 +1227,7 @@ def ready(authorization: str | None = Header(default=None)) -> JSONResponse:
                     "embed_provider": embed_settings.provider,
                     "embed_model": model,
                     "embed_dim": embed_dim,
+                    "embed_device": getattr(embedder, "device", None),
                     "auth_enabled": _auth_enabled(),
                     "engine_version": get_engine_version(),
                     "index_signature": authoritative_signature or active_signature,
@@ -1593,8 +1647,8 @@ def _hybrid_retrieve_response(payload: QuestionRequest, embed_settings: EmbedSet
 
     # Embed the query once, OFF the index lock (and off any per-request model rebuild).
     embedder = _embedder_or_503(embed_settings)
-    with _embed_lock:
-        qvec = [float(x) for x in embedder.embed_query(question)]
+    with _embeddings.turn():
+        qvec, usage = embedder.embed_query_with_usage(question)
 
     meta_cache: dict[str, dict[str, object]] = {}
     record_cache: dict[str, ChunkRecord | None] = {}
@@ -1725,7 +1779,7 @@ def _hybrid_retrieve_response(payload: QuestionRequest, embed_settings: EmbedSet
     return {
         "query": question,
         "chunks": chunks_out,
-        "embed": {"provider": embed_settings.provider, "model": model, "dim": embed_settings.dim},
+        "embed": {"provider": embed_settings.provider, "model": model, "dim": embed_settings.dim, **usage},
         "vector_backend": index_settings.backend,
         "elapsed_ms": elapsed_ms,
         "retrieval_strategy": trace["strategy"],
@@ -1894,7 +1948,7 @@ def index_file_endpoint(
     Unlike ``/api/index`` (flattened text), this preserves PDF pages and DOCX/Markdown
     structure so chunks stay self-describing. Parsing, chunking and embedding run OUTSIDE
     the index mutation lock; only the delete/upsert/save/state section holds ``_index_lock``
-    (embedding holds the separate ``_embed_lock``). Errors are redacted (no document text).
+    (embedding runs outside the publication lock). Errors are redacted (no document text).
     """
     _check_token(authorization)
     workspace_id = _validate_identifier("workspace_id", workspace_id)

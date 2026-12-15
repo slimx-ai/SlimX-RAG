@@ -87,7 +87,8 @@ def test_base_image_label_reflects_the_build_argument() -> None:
         assert not dockerfile.startswith("# syntax=")  # the BuildKit frontend is not a pinned input
     assert "uv lock --check" in DOCKERFILE and "uv lock --check" in PUBLISH
     assert "pip install uv==0.9.18" in CI and "--extra answer" in CI
-    assert "--reinstall-package torch" in GPU_DOCKERFILE and "torch==2.7.1+cu124" in GPU_DOCKERFILE
+    assert "ARG TORCH_CUDA_INDEX=https://download.pytorch.org/whl/cu126" in GPU_DOCKERFILE
+    assert "--reinstall-package torch" in GPU_DOCKERFILE and "torch==2.7.1+cu126" in GPU_DOCKERFILE
 
 
 def test_image_metadata_and_runtime_user() -> None:
