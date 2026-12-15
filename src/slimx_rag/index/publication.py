@@ -17,11 +17,30 @@ from pathlib import Path
 
 from slimx_rag.utils.commons import _atomic_write_lines, _atomic_write_text
 
-from .signature import INDEX_BUILD_RECEIPT_FILENAME, deletion_directory
+from .signature import INDEX_BUILD_RECEIPT_FILENAME, INDEX_INSTANCE_ID_FILENAME, deletion_directory
+
+
+def _sync(path: Path) -> None:
+    if os.name == "posix":
+        fd = os.open(path, os.O_RDONLY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
+
+def _regular_file(path: Path) -> bool:
+    try:
+        mode = path.lstat().st_mode
+    except FileNotFoundError:
+        return False
+    if not stat.S_ISREG(mode):
+        raise ValueError("Invalid publication artifact")
+    return True
 
 
 def deletion_record(directory: Path, doc_id: str) -> Path:
-    if re.fullmatch("[0-9a-f]{64}", doc_id) is None:
+    if directory.is_symlink() or re.fullmatch("[0-9a-f]{64}", doc_id) is None:
         raise ValueError("Invalid deletion identity")
     return directory / doc_id
 
@@ -45,18 +64,23 @@ class LocalPublication:
         present: dict[str, bool] = {}
         for i, path in enumerate(self.files):
             backup = self.directory / f"{i}.undo"
+            present[str(path.absolute())] = _regular_file(path)
+            if not present[str(path.absolute())]:
+                continue
             try:
                 backup.hardlink_to(path)
-            except FileNotFoundError:
-                present[str(path.absolute())] = False
-                continue
             except OSError:
                 # The state can be on a different volume, or links unavailable.
                 shutil.copyfile(path, backup)
-            present[str(path.absolute())] = True
+            _sync(backup)
+        _sync(self.directory)
+        if instance_id is not None:
+            _sync(self.pending.parent / INDEX_INSTANCE_ID_FILENAME)
         # Only a previously absent record can be created by this transaction.
         record = {"instance": instance_id, "present": present, "retiring": retiring}
         _atomic_write_text(self.pending, json.dumps(record))
+        _sync(self.pending)
+        _sync(self.pending.parent)
 
     def has_pending(self) -> bool:
         # A dangling link or inaccessible marker is not proof of a commit.
@@ -71,7 +95,7 @@ class LocalPublication:
         if not self.has_pending():
             self._try_cleanup()
             return False
-        if not stat.S_ISREG(self.pending.lstat().st_mode):
+        if not stat.S_ISREG(self.pending.lstat().st_mode) or not stat.S_ISDIR(self.directory.lstat().st_mode):
             raise ValueError("Invalid publication marker")
         record = json.loads(self.pending.read_text(encoding="utf-8"))
         if not isinstance(record, dict) or record.get("instance") != instance_id:
@@ -79,31 +103,46 @@ class LocalPublication:
         present = record.get("present")
         if not isinstance(present, dict) or list(present) != [str(p.absolute()) for p in self.files]:
             raise ValueError("Publication paths changed")
-        for i, path in enumerate(self.files):
-            backup = self.directory / f"{i}.undo"
-            existed = present[str(path.absolute())]
-            if existed is not backup.exists():
-                raise ValueError("Invalid or missing publication backup")
-            if not existed:
-                path.unlink(missing_ok=True)
-            else:
-                _restore(backup, path)
         retiring = record.get("retiring")
-        if retiring is not None:
-            if not isinstance(retiring, str):
-                raise ValueError("Invalid deletion identity")
-            deletion_record(deletion_directory(self.pending), retiring).unlink(missing_ok=True)
-        self.finish()
+        if retiring is not None and not isinstance(retiring, str):
+            raise ValueError("Invalid deletion identity")
+        directory = deletion_directory(self.pending)
+        record_path = deletion_record(directory, retiring) if retiring is not None else None
+        backups = [self.directory / f"{i}.undo" for i in range(len(self.files))]
+        for backup, existed in zip(backups, present.values(), strict=True):
+            if existed is not _regular_file(backup):
+                raise ValueError("Invalid or missing publication backup")
+        for path, backup, existed in zip(self.files, backups, present.values(), strict=True):
+            if existed:
+                _restore(backup, path)
+            else:
+                path.unlink(missing_ok=True)
+        if record_path is not None:
+            record_path.unlink(missing_ok=True)
+        self.finish(retiring)
         return True
 
-    def finish(self) -> None:
-        # Removing the marker is the commit point. Cleanup cannot change the outcome.
+    def finish(self, retiring: str | None = None) -> None:
+        # Flush replacements (or the recovered snapshot) before committing by marker removal.
+        for path in self.files:
+            if _regular_file(path):
+                _sync(path)
+        if retiring is not None:
+            record = deletion_record(deletion_directory(self.pending), retiring)
+            if _regular_file(record):
+                _sync(record)
+            _sync(record.parent)
+        for directory in {path.parent for path in self.files}:
+            _sync(directory)
         self.pending.unlink()
-        self._try_cleanup()
+        _sync(self.pending.parent)  # durable commit precedes discarding undo files
+        self._try_cleanup(committed=True)
 
-    def _try_cleanup(self) -> None:
+    def _try_cleanup(self, *, committed: bool = False) -> None:
         try:
             if self.directory.exists() and not self.directory.is_symlink():
+                if not committed:
+                    _sync(self.pending.parent)
                 self.cleanup()
         except OSError as exc:
             # Retry inactive backup removal on the next lease, never undo a commit.

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import dataclasses
+import errno
 import json
 import logging
 import os
@@ -900,6 +901,22 @@ def _local_index() -> bool:
     return (_index_settings().backend or "local").lower().strip() == "local"
 
 
+def _storage_full(exc: OSError) -> bool:
+    return exc.errno in (errno.ENOSPC, getattr(errno, "EDQUOT", errno.ENOSPC))
+
+
+class _StorageFull(HTTPException):
+    def __init__(self) -> None:
+        super().__init__(
+            status_code=503,
+            detail={
+                "code": "index_storage_full",
+                "retryable": False,
+                "owner_action": "Free disk space or inodes on the index and state volumes, check quotas, then retry.",
+            },
+        )
+
+
 class _PublicationIncomplete(HTTPException):
     def __init__(self) -> None:
         super().__init__(
@@ -907,7 +924,7 @@ class _PublicationIncomplete(HTTPException):
             detail={
                 "code": "index_publication_incomplete",
                 "retryable": True,
-                "owner_action": "Restore access to the index and state volumes, then check /ready before retrying.",
+                "owner_action": "Restore free space and volume access, then check /ready before retrying.",
             },
         )
 
@@ -923,13 +940,18 @@ def _recover_publication(publication: LocalPublication, lease: IndexInstanceLeas
 @contextmanager
 def _locked_corpus(*, create: bool = False, query: bool = False) -> Iterator[IndexInstanceLease]:
     """Serialize recovery and all service access to the published files, including hot reads."""
-    with _index_lock, locked_index_instance(_index_instance_id_path(), create=False, sync_owner=not query) as lease:
-        if _local_index():
-            _recover_publication(LocalPublication(_index_path(), _state_path()), lease)
-        # A delete on a pristine volume may have been interrupted before first use.
-        if create and lease.instance_id is None:
-            lease.publish_new()
-        yield lease
+    try:
+        with _index_lock, locked_index_instance(_index_instance_id_path(), create=False, sync_owner=not query) as lease:
+            if _local_index():
+                _recover_publication(LocalPublication(_index_path(), _state_path()), lease)
+            # A delete on a pristine volume may have been interrupted before first use.
+            if create and lease.instance_id is None:
+                lease.publish_new()
+            yield lease
+    except OSError as exc:
+        if _storage_full(exc):
+            raise _StorageFull() from exc
+        raise
 
 
 def _check_live(lease: IndexInstanceLease, doc_id: str) -> None:
@@ -952,7 +974,7 @@ def _mutation(lease: IndexInstanceLease, *, retiring: str | None = None) -> Iter
             deletion_record(lease.deletions, retiring).touch(mode=0o600, exist_ok=False)
         _mark_index_written()
         if publication:
-            publication.finish()
+            publication.finish(retiring)
     except BaseException:
         _reset_index_cache()
         if publication:
@@ -1025,6 +1047,8 @@ def ready(authorization: str | None = Header(default=None)) -> JSONResponse:
     try:
         out_dir.mkdir(parents=True, exist_ok=True)
     except OSError as exc:
+        if _storage_full(exc):
+            return not_ready("index_storage_full", owner_action=_StorageFull().detail["owner_action"])
         return not_ready("index_dir_unwritable", detail=type(exc).__name__)
     if not os.access(out_dir, os.W_OK):
         return not_ready("index_dir_unwritable")
@@ -1143,8 +1167,8 @@ def ready(authorization: str | None = Header(default=None)) -> JSONResponse:
                     "index_signature_source": ("persisted_build" if receipt is not None else "configured_partial"),
                 },
             )
-    except _PublicationIncomplete:
-        return not_ready("index_publication_incomplete")
+    except (_PublicationIncomplete, _StorageFull) as exc:
+        return not_ready(exc.detail["code"], owner_action=exc.detail["owner_action"])
     except TimeoutError as exc:
         return not_ready("index_instance_id_unavailable", detail=type(exc).__name__)
     except Exception as exc:  # noqa: BLE001 — readiness surfaces a reason, never raises

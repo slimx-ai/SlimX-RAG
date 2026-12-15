@@ -155,6 +155,13 @@ otherwise. The atomic `.slimx-publication.json` marker records the instance, pat
 which files existed. Removing it commits the operation. A lost response can follow
 a successful commit. Inspect the document or repeat the same request to reconcile.
 
+On POSIX filesystems, the service flushes undo files and the marker before mutation,
+then flushes changed files, deletion records and directories before acknowledging
+commit. Keep the original paths and regular files. Do not redirect recovery artifacts
+with symlinks. The filesystem and storage device must honor file and directory fsync.
+This ordering does not establish hardware power-loss safety. For HTTP 503
+`index_storage_full`, restore free blocks, inodes or quota and retry. Keep the ledger.
+
 After an interruption the next service corpus access, including `/ready`, restores the
 previous files before use. If restoration fails, access returns 503 with
 `index_publication_incomplete`. Preserve both recovery artifacts, restore the original
