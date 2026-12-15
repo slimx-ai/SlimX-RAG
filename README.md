@@ -469,6 +469,16 @@ slimx-rag retrieve --out-dir ./output --q "What does the corpus say about edge A
 slimx-rag ask --out-dir ./output --q "What does the corpus say about edge AI?"
 ```
 
+Standalone `ask` and `/api/ask` fit whole passages within the text character budget.
+They skip generation when none fit. Check `warnings` for omissions. The full ranked list stays
+in `retrieval.chunks`. A duplicate or malformed source label keeps its original
+`citation` and gets a unique `answer_label` when admitted.
+Only labels actually cited appear in `citations`. Generated answers with missing, malformed
+or unknown bracketed references are withheld. A valid reference alone cannot establish
+that a source supports the claim. The demo evaluation credits the exact insufficient-evidence
+response only when no passages were omitted. ControlRoom generates its own answers from
+`/api/retrieve`.
+
 Use a real SlimX model for polished demos:
 
 ```bash
