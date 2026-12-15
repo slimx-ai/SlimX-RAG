@@ -170,6 +170,37 @@ def test_failed_flush_rolls_back_delete(client, monkeypatch):
     assert _index(client, "w", "a", "Replacement").status_code == 200
 
 
+@pytest.mark.parametrize("redirect", ["symlink", "replacement"])
+def test_recovery_rejects_replaced_state_parent(tmp_path, redirect):
+    from slimx_rag.index.publication import LocalPublication
+
+    directory = tmp_path / "state"
+    directory.mkdir()
+    state = directory / "state.json"
+    state.write_text("original")
+    index = tmp_path / "index.jsonl"
+    pub = LocalPublication(index, state)
+    pub.prepare(None)
+    index.write_text("pending")
+    old = directory.rename(tmp_path / "old")
+    if redirect == "symlink":
+        target = tmp_path / "unrelated"
+        target.mkdir()
+        try:
+            directory.symlink_to(target, target_is_directory=True)
+        except OSError:
+            pytest.skip("fixture requires symbolic links")
+    else:
+        directory.mkdir()
+    state.write_text("unrelated")
+    with pytest.raises(ValueError):
+        LocalPublication(index, state).recover(None)
+    assert pub.has_pending() and index.read_text() == "pending" and state.read_text() == "unrelated"
+    directory.rename(tmp_path / "other")
+    old.rename(directory)
+    assert pub.recover(None) and not index.exists() and state.read_text() == "original"
+
+
 def test_recovery_rejects_redirected_backup(client):
     from slimx_rag.index.publication import LocalPublication
 

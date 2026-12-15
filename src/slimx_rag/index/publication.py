@@ -59,8 +59,20 @@ class LocalPublication:
         self.directory = index.parent / ".slimx-publication"
         self.pending = index.parent / ".slimx-publication.json"
 
+    def _parents(self) -> dict[str, list[str | int | None]]:
+        # Device numbers can change across remounts. Use the filesystem ID where available.
+        parents: dict[str, list[str | int | None]] = {}
+        for directory in {path.parent for path in self.files}:
+            resolved = directory.resolve(strict=True)
+            fsid = getattr(os.statvfs(resolved), "f_fsid", None) if hasattr(os, "statvfs") else None
+            parents[str(directory.absolute())] = [str(resolved), resolved.stat().st_ino, fsid]
+        return parents
+
     def prepare(self, instance_id: str | None, retiring: str | None = None) -> None:
         self.directory.mkdir(mode=0o700)
+        for directory in {path.parent for path in self.files}:
+            directory.mkdir(parents=True, exist_ok=True)
+        parents = self._parents()
         present: dict[str, bool] = {}
         for i, path in enumerate(self.files):
             backup = self.directory / f"{i}.undo"
@@ -77,7 +89,7 @@ class LocalPublication:
         if instance_id is not None:
             _sync(self.pending.parent / INDEX_INSTANCE_ID_FILENAME)
         # Only a previously absent record can be created by this transaction.
-        record = {"instance": instance_id, "present": present, "retiring": retiring}
+        record = {"instance": instance_id, "present": present, "parents": parents, "retiring": retiring}
         _atomic_write_text(self.pending, json.dumps(record))
         _sync(self.pending)
         _sync(self.pending.parent)
@@ -103,6 +115,8 @@ class LocalPublication:
         present = record.get("present")
         if not isinstance(present, dict) or list(present) != [str(p.absolute()) for p in self.files]:
             raise ValueError("Publication paths changed")
+        if record.get("parents") != self._parents():
+            raise ValueError("Unverified publication directories")
         retiring = record.get("retiring")
         if retiring is not None and not isinstance(retiring, str):
             raise ValueError("Invalid deletion identity")
