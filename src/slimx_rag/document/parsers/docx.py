@@ -8,6 +8,7 @@ table text, so the parser works even without the optional dependency.
 
 from __future__ import annotations
 
+import posixpath
 import re
 import xml.etree.ElementTree as ET
 from importlib.metadata import PackageNotFoundError, version
@@ -19,7 +20,7 @@ from ..parser import DocumentParseError
 from ..structure import detect_source_type
 
 PARSER_NAME = "native-docx"
-PARSER_VERSION = "1"
+PARSER_VERSION = "2"
 
 _W = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
 _HEADING_LEVEL = re.compile(r"heading\s*(\d)", re.IGNORECASE)
@@ -67,6 +68,40 @@ def _style_to_element(style_name: str | None) -> tuple[ElementType, int | None]:
     return ElementType.PARAGRAPH, None
 
 
+def _footnotes(archive: ZipFile) -> dict[str, str]:
+    rels = "word/_rels/document.xml.rels"
+    if rels not in archive.namelist():
+        return {}
+    for rel in ET.fromstring(archive.read(rels)):
+        if rel.get("Type") != "http://schemas.openxmlformats.org/officeDocument/2006/relationships/footnotes":
+            continue
+        if rel.get("TargetMode", "Internal") != "Internal":
+            continue
+        path = posixpath.normpath(posixpath.join("/word", rel.attrib["Target"])).lstrip("/")
+        root = ET.fromstring(archive.read(path))
+        return {
+            note.attrib[f"{{{_W}}}id"]: " ".join(
+                "".join(t.text or "" for t in p.iter(f"{{{_W}}}t")) for p in note.iter(f"{{{_W}}}p")
+            ).strip()
+            for note in root.findall(f"{{{_W}}}footnote")
+            if note.get(f"{{{_W}}}type", "normal") == "normal"
+        }
+    return {}
+
+
+def _with_notes(text: str, paragraph: ET.Element, notes: dict[str, str]) -> str:
+    # Only references in visible runs contribute. Never append the entire notes part.
+    for ref in paragraph.findall(f"{{{_W}}}r/{{{_W}}}footnoteReference"):
+        key = ref.get(f"{{{_W}}}id", "")
+        note = notes.get(key)
+        if note is None:
+            raise DocumentParseError("Unresolved DOCX footnote")
+        if note:
+            text += f" [{note}]"
+            notes[key] = ""  # A repeated reference must not amplify a large note.
+    return text.strip()
+
+
 class DocxParser:
     name = PARSER_NAME
     version = PARSER_VERSION
@@ -97,6 +132,11 @@ class DocxParser:
         from docx.table import Table  # type: ignore
         from docx.text.paragraph import Paragraph  # type: ignore
 
+        try:
+            with ZipFile(BytesIO(data)) as archive:
+                notes = _footnotes(archive)
+        except (BadZipFile, KeyError, ET.ParseError) as exc:
+            raise DocumentParseError("Invalid DOCX footnotes") from exc
         document = docx.Document(BytesIO(data))
         body = document.element.body
         out: list[tuple[ElementType, int | None, str]] = []
@@ -104,7 +144,7 @@ class DocxParser:
             tag = child.tag.split("}")[-1]
             if tag == "p":
                 para = Paragraph(child, document)
-                text = para.text.strip()
+                text = _with_notes(para.text, child, notes)
                 if not text:
                     continue
                 style = para.style.name if para.style is not None else None
@@ -112,7 +152,12 @@ class DocxParser:
                 out.append((el_type, level, text))
             elif tag == "tbl":
                 table = Table(child, document)
-                rows_text = [" | ".join(cell.text.strip() for cell in row.cells) for row in table.rows]
+                rows_text = [
+                    " | ".join(
+                        "\n".join(_with_notes(p.text, p._p, notes) for p in cell.paragraphs) for cell in row.cells
+                    )
+                    for row in table.rows
+                ]
                 text = "\n".join(r for r in rows_text if r.strip())
                 if text:
                     out.append((ElementType.TABLE, None, text))
@@ -122,12 +167,16 @@ class DocxParser:
         try:
             with ZipFile(BytesIO(data)) as archive:
                 document_xml = archive.read("word/document.xml")
-        except (BadZipFile, KeyError) as exc:
+                notes = _footnotes(archive)
+        except (BadZipFile, KeyError, ET.ParseError) as exc:
             raise DocumentParseError("Invalid DOCX file") from exc
         try:
             root = ET.fromstring(document_xml)
         except ET.ParseError as exc:
             raise DocumentParseError("Malformed DOCX document XML") from exc
+
+        def paragraph_text(p: ET.Element) -> str:
+            return _with_notes("".join(t.text or "" for t in p.iter(f"{{{_W}}}t")), p, notes)
 
         body = root.find(f"{{{_W}}}body")
         out: list[tuple[ElementType, int | None, str]] = []
@@ -142,7 +191,7 @@ class DocxParser:
                     pstyle = ppr.find(f"{{{_W}}}pStyle")
                     if pstyle is not None:
                         style = pstyle.get(f"{{{_W}}}val")
-                text = "".join(t.text or "" for t in child.iter(f"{{{_W}}}t")).strip()
+                text = paragraph_text(child)
                 if not text:
                     continue
                 el_type, level = _style_to_element(style)
@@ -152,7 +201,7 @@ class DocxParser:
                 for tr in child.findall(f"{{{_W}}}tr"):
                     cells = []
                     for tc in tr.findall(f"{{{_W}}}tc"):
-                        cells.append("".join(t.text or "" for t in tc.iter(f"{{{_W}}}t")).strip())
+                        cells.append("\n".join(paragraph_text(p) for p in tc.iter(f"{{{_W}}}p")))
                     row_texts.append(" | ".join(cells))
                 text = "\n".join(r for r in row_texts if r.strip())
                 if text:

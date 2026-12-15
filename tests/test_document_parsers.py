@@ -173,6 +173,37 @@ def _minimal_docx_bytes() -> bytes:
     return buf.getvalue()
 
 
+def test_docx_footnotes_follow_only_their_referencing_paragraph_or_cell() -> None:
+    ns = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+    body = (
+        '<w:p><w:r><w:t>Limit</w:t><w:footnoteReference w:id="7"/>'
+        '<w:footnoteReference w:id="7"/></w:r></w:p>'
+    )
+    cell = '<w:tc><w:p><w:r><w:t>Unit</w:t><w:footnoteReference w:id="8"/></w:r></w:p></w:tc>'
+    buf = BytesIO()
+    with ZipFile(buf, "w") as archive:
+        archive.writestr(
+            "word/document.xml",
+            f'<w:document xmlns:w="{ns}"><w:body>{body}<w:tbl><w:tr>{cell}</w:tr></w:tbl></w:body></w:document>',
+        )
+        archive.writestr(
+            "word/_rels/document.xml.rels",
+            '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+            '<Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/'
+            'footnotes" Target="notes.xml"/></Relationships>',
+        )
+        archive.writestr(
+            "word/notes.xml",
+            f'<w:footnotes xmlns:w="{ns}">'
+            '<w:footnote w:id="9"><w:p><w:r><w:t>Unreferenced</w:t></w:r></w:p></w:footnote>'
+            '<w:footnote w:id="8"><w:p><w:r><w:t>kg</w:t></w:r></w:p></w:footnote>'
+            '<w:footnote w:id="7"><w:p><w:r><w:t>Excludes VAT</w:t></w:r></w:p></w:footnote>'
+            '</w:footnotes>',
+        )
+    rows = DocxParser()._read_with_zip(buf.getvalue())
+    assert [row[2] for row in rows] == ["Limit [Excludes VAT]", "Unit [kg]"]
+
+
 def test_docx_zip_fallback_preserves_headings_and_tables() -> None:
     parser = DocxParser()
     rows = parser._read_with_zip(_minimal_docx_bytes())

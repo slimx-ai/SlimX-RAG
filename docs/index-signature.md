@@ -76,6 +76,12 @@ A different fingerprint means the document must be reindexed. A missing signatur
 older server or document record is unknown compatibility and should also be treated as
 needing reindex, not as compatible.
 
+The version 2 DOCX parser includes referenced Word footnotes alongside their
+paragraph or table cell. The parser registry fingerprint changes for every corpus,
+including those without DOCX files. Drain writes and rebuild on a separate volume
+from current, authorized originals before switching. Keep the prior engine and
+paired volume for rollback. Reconcile all intervening deletions before reactivation.
+
 The compatibility fingerprint includes the persistent instance ID, backend, all
 vector-affecting embedding inputs, parser registry, both chunk profiles, sanitized corpus
 namespace, metadata shaping, and identity/index schema versions. It deliberately excludes
