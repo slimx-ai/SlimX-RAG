@@ -8,6 +8,7 @@ from pathlib import Path
 import numpy as np
 from pydantic_core import to_json
 
+from slimx_rag.core.hashing import path_id
 from slimx_rag.embed import EmbeddedChunk
 from slimx_rag.settings import IndexSettings
 from slimx_rag.utils.commons import _atomic_write_lines
@@ -93,8 +94,13 @@ class LocalJsonlIndexBackend(IndexBackend):
                 vec = [float(x) for x in (rec.get("vector") or [])]
                 txt = str(rec.get("text") or "")
                 md = dict(rec.get("metadata") or {})
-                if retired and md.get("doc_id") in retired:
-                    raise RuntimeError("Corrupt index state: retired chunk present")
+                if retired:
+                    # Scoped retrieval uses public IDs, even if a restored hash is stale.
+                    ws, doc = md.get("workspace_id"), md.get("document_id")
+                    if md.get("doc_id") in retired or (
+                        isinstance(ws, str) and isinstance(doc, str) and path_id(f"{ws}/{doc}") in retired
+                    ):
+                        raise RuntimeError("Corrupt index state: retired chunk present")
                 if not cid:
                     continue
 

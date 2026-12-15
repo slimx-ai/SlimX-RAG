@@ -870,7 +870,7 @@ def _cache_key() -> tuple[object, ...]:
         settings.backend,
         repr(settings.backend_config),
         _index_token(_state_path()),
-        _index_token(deletion_directory(_index_path())) if settings.backend == "local" else None,
+        _index_token(deletion_directory(_index_path())) if _local_index(settings) else None,
     )
 
 
@@ -904,8 +904,8 @@ def _reset_index_cache() -> None:
         _lexical_token = None
 
 
-def _local_index() -> bool:
-    return (_index_settings().backend or "local").lower().strip() == "local"
+def _local_index(settings: IndexSettings | None = None) -> bool:
+    return ((settings or _index_settings()).backend or "local").lower().strip() == "local"
 
 
 def _storage_full(exc: OSError) -> bool:

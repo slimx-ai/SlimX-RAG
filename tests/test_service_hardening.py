@@ -858,12 +858,22 @@ def test_delete_commit_failure_and_cli_rebuild(client, tmp_path, monkeypatch, ca
     assert _index(client, "w", "a.md", "Retry").json()["detail"]["code"] == "document_deleted"
 
 
-@pytest.mark.parametrize("restore", ["index", "state", "ledger"])
-def test_retired_identity_blocks_mixed_restore(client: TestClient, restore: str):
+@pytest.mark.parametrize("restore", ["index", "state", "ledger", "mismatched-row"])
+def test_retired_identity_blocks_mixed_restore(client: TestClient, restore: str, monkeypatch: pytest.MonkeyPatch):
+    if restore == "ledger":
+        monkeypatch.setenv("RAG_INDEX_BACKEND", "LOCAL")
     assert _index(client, "w", "a", "Retired quokka").status_code == 200
     assert _index(client, "w", "b", "Live quokka").status_code == 200
     index, state = server._index_path(), server._state_path()
-    snapshots = {"index": (index, index.read_bytes()), "state": (state, state.read_bytes())}
+    rows = [json.loads(line) for line in index.read_text().splitlines()]
+    for row in rows:
+        if row["metadata"]["document_id"] == "a":
+            row["metadata"]["doc_id"] = server.path_id("w/other")
+    snapshots = {
+        "index": (index, index.read_bytes()),
+        "state": (state, state.read_bytes()),
+        "mismatched-row": (index, b"\n".join(json.dumps(row).encode() for row in rows)),
+    }
     if restore == "ledger":
         # Importing a newer retirement into an already warm generation must invalidate it.
         assert client.delete("/api/documents/absent?workspace_id=w").status_code == 200
