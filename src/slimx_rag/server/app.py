@@ -13,6 +13,7 @@ from collections import deque
 from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
+from functools import partial
 from pathlib import Path
 from typing import Any, Literal
 
@@ -60,6 +61,7 @@ from slimx_rag.retrieval import (
     ScopeNotSupportedError,
     retrieve,
 )
+from slimx_rag.retrieval.comparison import comparison_parts, supplement
 from slimx_rag.retrieval.retriever import in_scope
 from slimx_rag.settings import (
     ChunkSettings,
@@ -608,6 +610,10 @@ class QuestionRequest(BaseModel):
             if info.data.get("workspace_id") is None:
                 raise ValueError("document_ids requires workspace_id")
         return value
+
+
+class RetrieveRequest(QuestionRequest):
+    compare_named_documents: bool = Field(default=False, strict=True)
 
 
 class EvalRequest(BaseModel):
@@ -1763,6 +1769,19 @@ def _hybrid_retrieve_response(payload: QuestionRequest, embed_settings: EmbedSet
         index_settings = _index_settings()
         generation = snapshot.instance_id
 
+    top_k = payload.top_k or index_settings.top_k
+    compare = isinstance(payload, RetrieveRequest) and payload.compare_named_documents
+    if compare and (
+        not payload.document_ids
+        or payload.top_k != 8
+        or not _local_index(index_settings)
+        or embed_settings.provider not in {"hash", "hf"}
+    ):
+        raise HTTPException(
+            status_code=400,
+            detail="Named comparisons require scoped document_ids, top_k=8 and local JSONL with hash or HF embeddings.",
+        )
+
     # Embed the query once, OFF the index lock (and off any per-request model rebuild).
     embedder = _embedder_or_503(embed_settings)
     with _embeddings.turn():
@@ -1770,7 +1789,6 @@ def _hybrid_retrieve_response(payload: QuestionRequest, embed_settings: EmbedSet
 
     meta_cache: dict[str, dict[str, object]] = {}
     record_cache: dict[str, ChunkRecord | None] = {}
-    top_k = payload.top_k or index_settings.top_k
     settings = _retrieval_settings()
     settings = dataclasses.replace(
         settings,
@@ -1779,11 +1797,12 @@ def _hybrid_retrieve_response(payload: QuestionRequest, embed_settings: EmbedSet
         lexical_candidates=max(top_k, settings.lexical_candidates),
     )
 
-    with _locked_corpus(query=True) as lease:
+    def check_generation(lease: IndexInstanceLease, token: tuple[object, ...] | None = None) -> None:
         if (
             lease.instance_id != generation
             or _embed_settings() != embed_settings
             or _index_settings() != index_settings
+            or (token is not None and _cache_key() != token)
         ):
             raise HTTPException(
                 status_code=409,
@@ -1793,6 +1812,9 @@ def _hybrid_retrieve_response(payload: QuestionRequest, embed_settings: EmbedSet
                     "owner_action": "Retry retrieval against the current corpus generation.",
                 },
             )
+
+    with _locked_corpus(query=True) as lease:
+        check_generation(lease)
         # Eviction cannot revoke a backend reference held across embedding. Acquire
         # only here, so both BM25 and dense search see the same committed corpus.
         backend = _current_backend()
@@ -1812,7 +1834,15 @@ def _hybrid_retrieve_response(payload: QuestionRequest, embed_settings: EmbedSet
         # Re-evaluate the exact scope on this lease. Never carry membership across
         # requests, and never rely on bookkept state to enumerate searchable rows.
         eligible = None
-        if scope_ws or scope_docs:
+        titles: dict[tuple[object, object], dict[str, Any]] = {}
+        if compare:
+            eligible = {}
+            for cid, text, md in backend.iter_chunks():
+                _check_connected()
+                if in_scope(md, scope_ws, scope_docs):
+                    eligible[cid] = text
+                    titles[(md.get("document_id"), md.get("content_hash"))] = md
+        elif scope_ws or scope_docs:
             eligible = {cid: text for cid, text, md in backend.iter_chunks() if in_scope(md, scope_ws, scope_docs)}
         lexical = _current_lexical(backend) if settings.enable_lexical else None
 
@@ -1821,12 +1851,12 @@ def _hybrid_retrieve_response(payload: QuestionRequest, embed_settings: EmbedSet
             _check_connected()
             return eligible is None or cid in eligible
 
-        def dense_search(_q: str, k: int) -> list[tuple[str, float]]:
+        def dense_search(_q: str, k: int, *, vector: list[float] = qvec) -> list[tuple[str, float]]:
             _check_connected()
             if eligible is not None:
-                raw = backend.query_subset(qvec, eligible, top_k=k)
+                raw = backend.query_subset(vector, eligible, top_k=k)
             else:
-                raw = backend.query(qvec, top_k=k)
+                raw = backend.query(vector, top_k=k)
             return [(r.chunk_id, float(r.score)) for r in raw]
 
         def get_record(cid: str) -> ChunkRecord | None:
@@ -1850,8 +1880,35 @@ def _hybrid_retrieve_response(payload: QuestionRequest, embed_settings: EmbedSet
             lexical_filter=lexical_filter if eligible is not None or len(backend) else None,
         )
         results, trace = retriever.retrieve(question, settings=settings)
+        results = results[:top_k]
+        parts = (
+            comparison_parts(question, titles.values(), results, meta_cache)
+            if compare and len(results) == 8 else []
+        )
+        token = _cache_key() if parts else None
 
-    results = results[:top_k]
+    if compare:
+        extra, added = [], 0
+        if parts:
+            # Never embed under the corpus lease. A document write can change the
+            # underlying snapshot without changing the generation (including deletes).
+            with _embeddings.turn():
+                for part, _ in parts:
+                    _check_connected()
+                    extra.append(embedder.embed_query_with_usage(part))
+            with _locked_corpus(query=True) as lease:
+                check_generation(lease, token)
+                searches = []
+                for (part, _), (vector, _) in zip(parts, extra, strict=True):
+                    sub = dataclasses.replace(retriever, dense_search=partial(dense_search, vector=vector))
+                    searches.append(sub.retrieve(part, settings=settings)[0])
+                added = supplement(results, parts, searches, meta_cache)
+        trace["comparison"] = {
+            "extra_searches": len(extra),
+            "added": added,
+            "embed": [u for _, u in extra],
+            "document_ids": [owner[0] for _, owner in parts],
+        }
     trace["final_count"] = len(results)
     trace["final_parents"] = len({r.parent_id for r in results})
     elapsed_ms = int((time.perf_counter() - started) * 1000)
@@ -1888,6 +1945,10 @@ def _hybrid_retrieve_response(payload: QuestionRequest, embed_settings: EmbedSet
                     "rerank_score": r.rerank_score,
                     "final_rank": r.final_rank,
                     "parent_reason": r.parent_reason,
+                    **(
+                        {"score_origin": "comparison", "subquery_index": 0}
+                        if r.parent_reason == "named_comparison" else {}
+                    ),
                     "sibling_expanded": r.sibling_expanded,
                 },
             }
@@ -1905,7 +1966,7 @@ def _hybrid_retrieve_response(payload: QuestionRequest, embed_settings: EmbedSet
 
 
 @_reads.post("/api/retrieve")
-def retrieve_endpoint(payload: QuestionRequest, authorization: str | None = Header(default=None)) -> dict[str, Any]:
+def retrieve_endpoint(payload: RetrieveRequest, authorization: str | None = Header(default=None)) -> dict[str, Any]:
     _check_token(authorization)
     _require_workspace_scope(payload)
     embed_settings = _embed_settings()
@@ -1919,6 +1980,8 @@ def retrieve_endpoint(payload: QuestionRequest, authorization: str | None = Head
 
 def _retrieve_response(payload: QuestionRequest, embed_settings: EmbedSettings) -> dict[str, Any]:
     if not _local_index():
+        if isinstance(payload, RetrieveRequest) and payload.compare_named_documents:
+            raise HTTPException(status_code=400, detail="Named comparisons require local JSONL.")
         try:
             with _index_lock:
                 result = retrieve(
