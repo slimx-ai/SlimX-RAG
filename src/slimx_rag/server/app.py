@@ -12,13 +12,18 @@ import time
 from collections import deque
 from collections.abc import Iterator
 from contextlib import contextmanager
+from contextvars import ContextVar
 from pathlib import Path
 from typing import Any, Literal
 
-from fastapi import FastAPI, File, Form, Header, HTTPException, UploadFile
+from anyio import create_task_group
+from fastapi import APIRouter, FastAPI, File, Form, Header, HTTPException, UploadFile
 from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi.routing import APIRoute
 from langchain_core.documents import Document
 from pydantic import BaseModel, Field, ValidationError, field_validator
+from starlette.datastructures import Headers
+from starlette.types import Message, Receive, Scope, Send
 
 from slimx_rag.answer import answer
 from slimx_rag.chunk import TokenCounter, chunk_parsed_document
@@ -358,7 +363,7 @@ def _current_lexical(backend: IndexBackend) -> Bm25Index | None:
     with _index_lock:
         token = _cache_key()
         if _lexical is None or _lexical_token != token:
-            _lexical = Bm25Index().build((cid, text) for cid, text, _md in backend.iter_chunks())
+            _lexical = (_lexical or Bm25Index()).build((cid, text) for cid, text, _md in backend.iter_chunks())
             _lexical_token = token
         return _lexical
 
@@ -760,6 +765,58 @@ def _embedder_or_503(embed_settings: EmbedSettings) -> Embedder:
         ) from exc
 
 
+_disconnected: ContextVar[threading.Event | None] = ContextVar("rag_disconnected", default=None)
+
+
+def _worker_routes(lane: str, capacity: int) -> APIRouter:
+    """Authenticate and reserve a slot before FastAPI reads JSON or spools an upload."""
+    slots = threading.BoundedSemaphore(capacity)
+
+    class WorkerRoute(APIRoute):
+        async def handle(self, scope: Scope, receive: Receive, send: Send) -> None:
+            if scope["method"] != "POST":
+                return await super().handle(scope, receive, send)
+            _check_token(Headers(scope=scope).get("authorization"))
+            if not slots.acquire(blocking=False):
+                raise HTTPException(503, detail={"code": f"{lane}_busy", "retryable": True})
+            stopped = threading.Event()
+            token = _disconnected.set(stopped)
+
+            async def watch() -> None:
+                # The last request frame has been delivered. Only a disconnect remains.
+                if (await receive())["type"] == "http.disconnect":
+                    stopped.set()
+
+            async def body() -> Message:
+                message = await receive()
+                if message["type"] == "http.request" and not message.get("more_body"):
+                    tasks.start_soon(watch)
+                return message
+
+            try:
+                async with create_task_group() as tasks:
+                    try:
+                        await super().handle(scope, body, send)
+                    finally:
+                        tasks.cancel_scope.cancel()
+            finally:
+                _disconnected.reset(token)
+                slots.release()
+
+    return APIRouter(route_class=WorkerRoute)
+
+
+_reads = _worker_routes("retrieval", 32)
+_writes = _worker_routes("indexing", 2)
+_answers = _worker_routes("generation", 1)
+
+
+def _check_connected() -> None:
+    stopped = _disconnected.get()
+    if stopped is not None and stopped.is_set():
+        raise HTTPException(499, detail={"code": "client_disconnected"})
+
+
 class _EmbeddingQueue:
     """One encoder, FIFO in each lane. Alternate lanes whenever both have work."""
 
@@ -783,8 +840,15 @@ class _EmbeddingQueue:
                 raise HTTPException(503, detail={"code": "embedding_queue_full", "retryable": True})
             queue.append(ticket)
             try:
-                if not self.condition.wait_for(ready, timeout=60):
-                    raise HTTPException(503, detail={"code": "embedding_queue_timeout", "retryable": True})
+                deadline = time.monotonic() + 60
+                while True:
+                    _check_connected()
+                    if ready():
+                        break
+                    left = deadline - time.monotonic()
+                    if left <= 0:
+                        raise HTTPException(503, detail={"code": "embedding_queue_timeout", "retryable": True})
+                    self.condition.wait(min(left, 0.2))
             except BaseException:
                 queue.remove(ticket)
                 self.condition.notify_all()
@@ -1004,10 +1068,24 @@ def _recover_publication(publication: LocalPublication, lease: IndexInstanceLeas
 
 
 @contextmanager
+def _corpus_turn() -> Iterator[None]:
+    while not _index_lock.acquire(timeout=0.2):
+        _check_connected()
+    try:
+        _check_connected()
+        yield
+    finally:
+        _index_lock.release()
+
+
+@contextmanager
 def _locked_corpus(*, create: bool = False, query: bool = False) -> Iterator[IndexInstanceLease]:
     """Serialize recovery and all service access to the published files, including hot reads."""
     try:
-        with _index_lock, locked_index_instance(_index_instance_id_path(), create=False, sync_owner=not query) as lease:
+        with (
+            _corpus_turn(),
+            locked_index_instance(_index_instance_id_path(), create=False, sync_owner=not query) as lease,
+        ):
             if _local_index():
                 _recover_publication(LocalPublication(_index_path(), _state_path()), lease)
             # A delete on a pristine volume may have been interrupted before first use.
@@ -1731,16 +1809,15 @@ def _hybrid_retrieve_response(payload: QuestionRequest, embed_settings: EmbedSet
         eligible = None
         if scope_ws or scope_docs:
             eligible = {cid: text for cid, text, md in backend.iter_chunks() if in_scope(md, scope_ws, scope_docs)}
-        lexical = None
-        if settings.enable_lexical:
-            # Small scopes are cheaper to tokenize directly than rebuilding the
-            # a large sidecar after publication. Reuse it for small indexes or broad scopes.
-            if eligible is not None and len(eligible) <= 1024 < len(backend):
-                lexical = Bm25Index().build(eligible.items())
-            else:
-                lexical = _current_lexical(backend)
+        lexical = _current_lexical(backend) if settings.enable_lexical else None
+
+        def lexical_filter(cid: str) -> bool:
+            # Cold tokenization can hold the corpus lease for seconds on a large index.
+            _check_connected()
+            return eligible is None or cid in eligible
 
         def dense_search(_q: str, k: int) -> list[tuple[str, float]]:
+            _check_connected()
             if eligible is not None:
                 raw = backend.query_subset(qvec, eligible, top_k=k)
             else:
@@ -1765,7 +1842,7 @@ def _hybrid_retrieve_response(payload: QuestionRequest, embed_settings: EmbedSet
             get_record=get_record,
             lexical=lexical,
             # Spend the lexical budget on in-scope chunks only (and report in-scope counts).
-            lexical_filter=eligible.__contains__ if eligible is not None else None,
+            lexical_filter=lexical_filter if eligible is not None or len(backend) else None,
         )
         results, trace = retriever.retrieve(question, settings=settings)
 
@@ -1822,7 +1899,7 @@ def _hybrid_retrieve_response(payload: QuestionRequest, embed_settings: EmbedSet
     }
 
 
-@app.post("/api/retrieve")
+@_reads.post("/api/retrieve")
 def retrieve_endpoint(payload: QuestionRequest, authorization: str | None = Header(default=None)) -> dict[str, Any]:
     _check_token(authorization)
     _require_workspace_scope(payload)
@@ -1856,7 +1933,7 @@ def _retrieve_response(payload: QuestionRequest, embed_settings: EmbedSettings) 
     return _hybrid_retrieve_response(payload, embed_settings)
 
 
-@app.post("/api/index")
+@_writes.post("/api/index")
 def index_endpoint(payload: IndexRequest, authorization: str | None = Header(default=None)) -> dict[str, Any]:
     """Ingest one posted document into the live index (chunk -> embed -> upsert).
 
@@ -1968,7 +2045,7 @@ def index_endpoint(payload: IndexRequest, authorization: str | None = Header(def
     }
 
 
-@app.post("/api/index/file")
+@_writes.post("/api/index/file")
 def index_file_endpoint(
     file: UploadFile = File(...),  # noqa: B008 — FastAPI dependency-injection default
     workspace_id: str = Form(...),
@@ -2189,6 +2266,7 @@ def _publish_document(
             "parser": parser_pipeline,
             "source_type": parsed.source_type,
         }
+        _check_connected()
         with _mutation(lease):
             idx.delete_doc(doc_id)
             upserted = idx.upsert(items, skip_existing=False)
@@ -2309,7 +2387,7 @@ def delete_document_endpoint(
     }
 
 
-@app.post("/api/ask")
+@_answers.post("/api/ask")
 def ask_endpoint(payload: QuestionRequest, authorization: str | None = Header(default=None)) -> dict[str, Any]:
     _check_token(authorization)
     _require_workspace_scope(payload)
@@ -2325,6 +2403,7 @@ def ask_endpoint(payload: QuestionRequest, authorization: str | None = Header(de
     # answer() may call out to an LLM; run it outside the index lock. The caller may only pick
     # the model when RAG_ALLOW_MODEL_OVERRIDE is set (provider egress with server credentials).
     model: str = _resolve_answer_model(payload.model)
+    _check_connected()
     result = answer(
         payload.question,
         retrieval,
@@ -2374,7 +2453,7 @@ def _retrieval_for_answer(payload: QuestionRequest, embed_settings: EmbedSetting
     )
 
 
-@app.post("/api/eval/run")
+@_answers.post("/api/eval/run")
 def eval_endpoint(payload: EvalRequest, authorization: str | None = Header(default=None)) -> dict[str, Any]:
     _check_token(authorization)
     _require_workspace_scope(payload)
@@ -2407,7 +2486,9 @@ def eval_endpoint(payload: EvalRequest, authorization: str | None = Header(defau
             workspace_id=payload.workspace_id,
             document_ids=payload.document_ids,
         )
-        return _retrieval_for_answer(request, embed_settings)
+        retrieval = _retrieval_for_answer(request, embed_settings)
+        _check_connected()
+        return retrieval
 
     try:
         report = run_eval(
@@ -2428,6 +2509,11 @@ def eval_endpoint(payload: EvalRequest, authorization: str | None = Header(defau
     except Exception as exc:  # noqa: BLE001
         raise _service_failure(exc) from exc
     return {"markdown": report.to_markdown(), "cases": report.cases}
+
+
+app.include_router(_reads)
+app.include_router(_writes)
+app.include_router(_answers)
 
 
 @app.get("/", response_class=HTMLResponse)

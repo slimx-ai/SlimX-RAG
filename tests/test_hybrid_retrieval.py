@@ -144,3 +144,26 @@ def test_multilingual_identifiers_and_dates() -> None:
     assert lexical_tokens("تاريخ geïndexeerd K2.6 MAX_KG") == ["تاريخ", "geïndexeerd", "k2.6", "max_kg"]
     assert query_identifiers("2026 K2.6 2026-03-19") == {"k2.6", "2026-03-19"}
     assert query_intent("متى صدر؟") == query_intent("Wanneer verscheen het?") == "temporal"
+
+
+def test_bm25_reuses_only_unchanged_in_scope_text(monkeypatch) -> None:
+    from slimx_rag.retrieval import lexical
+
+    seen = []
+
+    def tokenize(text):
+        seen.append(text)
+        return lexical_tokens(text)
+
+    monkeypatch.setattr(lexical, "lexical_tokens", tokenize)
+    idx = Bm25Index().build([("a", "alpha alpha"), ("b", "beta beta"), ("x", "private gamma")])
+    assert idx.search("alpha", top_k=2, allow=lambda cid: cid == "a")
+    assert "private gamma" not in seen and "beta beta" not in seen
+    seen.clear()
+    idx.build([("a", "alpha alpha"), ("b", "beta beta")])
+    scores = idx.search("alpha beta", top_k=2)
+    assert "alpha alpha" not in seen
+    assert scores == Bm25Index().build([("a", "alpha alpha"), ("b", "beta beta")]).search("alpha beta", top_k=2)
+    idx.build([("a", "different")])
+    assert idx.search("alpha beta", top_k=2) == []
+    assert idx.search("different", top_k=2)[0][0] == "a"

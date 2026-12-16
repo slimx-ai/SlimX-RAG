@@ -119,14 +119,15 @@ def test_local_query_ranks_by_cosine_and_survives_mutation(tmp_path):
     assert top[0].chunk_id == "exact"
     assert "near" not in {r.chunk_id for r in top}
 
-    # A rejected batch may already have changed the backend. Never combine its
-    # replacement text with a score from the superseded vector.
-    with pytest.raises(RuntimeError, match="Vector dim mismatch"):
-        idx.upsert([
-            EmbeddedChunk("exact", [0.0, 1.0], "replacement", {}),
-            EmbeddedChunk("invalid", [1.0], "invalid", {}),
-        ], skip_existing=False)
-    assert idx.query([1.0, 0.0], top_k=1)[0].chunk_id == "mid"
+    # Rejection must preserve both the cached ranking and the stored row.
+    for bad, error in [([1.0], RuntimeError), ([float("nan"), 1.0], ValueError)]:
+        with pytest.raises(error, match="Vector dim mismatch|finite"):
+            idx.upsert([
+                EmbeddedChunk("exact", [0.0, 1.0], "replacement", {}),
+                EmbeddedChunk("invalid", bad, "invalid", {}),
+            ], skip_existing=False)
+        assert idx.query([1.0, 0.0], top_k=3) == top
+        assert [row.text for row in idx.get_chunks(["exact", "invalid"])] == ["exact"]
 
     def interrupted():
         yield "mid"

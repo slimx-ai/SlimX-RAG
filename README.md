@@ -130,16 +130,11 @@ Downstream applications should persist the successful indexing signature and com
 compatibility fingerprint with `/ready`; see
 [the index signature contract](docs/index-signature.md).
 
-### Explicit index reset
-
-When `/ready` reports a corpus-wide signature, receipt, state, or instance mismatch,
-an operator can explicitly discard a local JSONL/FAISS corpus without pretending that the
-embedding configuration changed. Configure the canonical service token first; the legacy
 ### Service settings added in 0.3.0
 
 | Variable | Effect |
 | --- | --- |
-| `RAG_REQUIRE_WORKSPACE_SCOPE=1` | `/api/retrieve` and `/api/ask` refuse requests without `workspace_id` (400 `workspace_scope_required`). Recommended for multi-tenant hosts. Known limitation: BM25 document-frequency statistics span the whole index, so another tenant's text can move in-scope lexical scores and a scoped caller can infer how common a term is across tenants; candidates and text never cross scope. |
+| `RAG_REQUIRE_WORKSPACE_SCOPE=1` | Require `workspace_id` for retrieval, answers and evaluation (400 `workspace_scope_required`). Local BM25 scores and dense candidates use only the requested scope. Pass authorized `document_ids` for project isolation. |
 | `RAG_HF_REVISION` | Exact 40-hex commit for the HF model. Mutable refs fail validation. A pinned deployment requires `hf_revision` for a new model. Explicit pins persist in `embed_override.json` beside the index. To recover an unavailable pin, stop the service, back up and remove that override, restart with the image pin and check readiness before [rebuilding](docs/index-signature.md#reset-behavior). Device changes cannot rebuild a populated corpus. |
 | `RAG_EMBED_QUERY_PREFIX` / `RAG_EMBED_DOCUMENT_PREFIX` | Prefixes for asymmetric embedding models (part of the embedding identity). |
 | `RAG_ALLOW_MODEL_OVERRIDE=1` | Lets `/api/ask` and `/api/eval/run` honour a caller-supplied `model`; off by default (provider egress with server credentials). |
@@ -151,7 +146,12 @@ embedding configuration changed. Configure the canonical service token first; th
 silently widening the scope, and `document_ids` always requires `workspace_id`. Binary files and HTML are rejected by `/api/index/file` with
 422 `parse_failed: UnsupportedDocumentError` so a host can fall back to its own extracted text.
 
-`DEMO_AUTH_TOKEN` is deliberately insufficient for this destructive endpoint:
+### Explicit index reset
+
+When `/ready` reports a corpus-wide signature, receipt, state, or instance mismatch,
+an operator can explicitly discard a local JSONL/FAISS corpus without pretending that the
+embedding configuration changed. This route requires `RAG_AUTH_TOKEN`.
+The legacy `DEMO_AUTH_TOKEN` cannot authorize a reset.
 
 ```bash
 export RAG_AUTH_TOKEN="replace-me"

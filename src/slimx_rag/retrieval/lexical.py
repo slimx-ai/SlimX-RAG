@@ -36,61 +36,60 @@ class Bm25Index:
     def __init__(self, *, k1: float = 1.5, b: float = 0.75) -> None:
         self.k1 = k1
         self.b = b
-        self._ids: list[str] = []
-        self._tf: list[Counter[str]] = []
-        self._len: list[int] = []
-        self._df: dict[str, int] = {}
-        self._avgdl: float = 0.0
-        self._n: int = 0
+        self._texts: dict[str, str] = {}
+        self._counts: dict[str, tuple[Counter[str], int]] = {}
 
     def build(self, docs: Iterable[tuple[str, str]]) -> Bm25Index:
-        self._ids, self._tf, self._len, self._df = [], [], [], {}
-        total = 0
-        for chunk_id, text in docs:
-            tokens = lexical_tokens(text)
-            tf = Counter(tokens)
-            self._ids.append(chunk_id)
-            self._tf.append(tf)
-            self._len.append(len(tokens))
-            total += len(tokens)
-            for term in tf:
-                self._df[term] = self._df.get(term, 0) + 1
-        self._n = len(self._ids)
-        self._avgdl = (total / self._n) if self._n else 0.0
+        # Reuse only token counts. A replacement can keep a chunk ID but change
+        # its text. Removed rows must leave the cache even when their ID is reused.
+        texts = dict(docs)
+        self._counts = {cid: row for cid, row in self._counts.items() if texts.get(cid) == self._texts[cid]}
+        self._texts = texts
         return self
 
     def __len__(self) -> int:
-        return self._n
+        return len(self._texts)
 
     def search(self, query: str, *, top_k: int, allow: Callable[[str], bool] | None = None) -> list[tuple[str, float]]:
-        terms = Counter(t for t in lexical_tokens(query) if t in self._df)
+        terms = Counter(lexical_tokens(query))
         if not terms:
             return []
-        # Reuse cached term frequencies, never corpus-wide IDF or length statistics
-        # for scoped reads. Only query terms need scoped document frequencies.
-        indices: range | list[int] = range(self._n)
-        df, avgdl = self._df, self._avgdl
-        if allow is not None:
-            indices = [i for i, cid in enumerate(self._ids) if allow(cid)]
-            if not indices:
-                return []
-            avgdl = sum(self._len[i] for i in indices) / len(indices)
-            df = Counter(t for i in indices for t in terms.keys() & self._tf[i].keys())
+        # Membership, length and document frequencies always belong to this request.
+        matched: list[str] = []
+        df: Counter[str] = Counter()
+        total = count = 0
+        for cid, text in self._texts.items():
+            if allow is not None and not allow(cid):
+                continue
+            row = self._counts.get(cid)
+            if row is None:
+                tokens = lexical_tokens(text)
+                row = self._counts[cid] = (Counter(tokens), len(tokens))
+            tf, length = row
+            count += 1
+            total += length
+            present = terms.keys() & tf.keys()
+            if present:
+                matched.append(cid)
+                df.update(present)
+        if not matched:
+            return []
+        avgdl = total / count
         weights = {
-            t: freq * math.log(1.0 + (len(indices) - df[t] + 0.5) / (df[t] + 0.5))
+            t: freq * math.log(1.0 + (count - df[t] + 0.5) / (df[t] + 0.5))
             for t, freq in terms.items()
             if df.get(t)
         }
         scored: list[tuple[str, float]] = []
-        for i in indices:
-            tf = self._tf[i]
-            norm = self.k1 * (1.0 - self.b + self.b * self._len[i] / (avgdl or 1.0))
+        for cid in matched:
+            tf, length = self._counts[cid]
+            norm = self.k1 * (1.0 - self.b + self.b * length / (avgdl or 1.0))
             score = 0.0
             for term, weight in weights.items():
                 f = tf.get(term, 0)
                 if f:
                     score += weight * (f * (self.k1 + 1.0)) / (f + norm)
             if score > 0.0:
-                scored.append((self._ids[i], score))
+                scored.append((cid, score))
         scored.sort(key=lambda kv: (-kv[1], kv[0]))
         return scored[:top_k]
