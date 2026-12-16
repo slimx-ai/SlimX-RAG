@@ -53,8 +53,10 @@ class AnswerResult:
         return asdict(self)
 
 
-def _prepare(retrieval: RetrievalResult, limit: int | None) -> dict[int, str]:
+def passage_labels(retrieval: RetrievalResult, limit: int | None, *, model: str | None = None) -> dict[int, str]:
     """Map admitted ranks to unique labels, reserving even the omitted sources' names."""
+    if limit is None and model is not None:
+        limit = default_max_context_chars_for_model(model)
     labels = Counter(c.citation for c in retrieval.chunks)
     aliases = (f"[Passage {i}]" for i in count(1) if f"[Passage {i}]" not in labels)
     admitted = {}
@@ -89,7 +91,7 @@ def build_grounded_prompt(
     system_prompt: str = DEFAULT_SYSTEM_PROMPT,
     max_context_chars: int | None = None,
 ) -> str:
-    return _prompt(question, retrieval, _prepare(retrieval, max_context_chars), system_prompt)
+    return _prompt(question, retrieval, passage_labels(retrieval, max_context_chars), system_prompt)
 
 
 def answer(
@@ -103,9 +105,7 @@ def answer(
     timeout: float | None = None,
     max_context_chars: int | None = None,
 ) -> AnswerResult:
-    if max_context_chars is None:
-        max_context_chars = default_max_context_chars_for_model(model)
-    passages = _prepare(retrieval, max_context_chars)
+    passages = passage_labels(retrieval, max_context_chars, model=model)
     evidence = retrieval.to_dict()
     for i, label in passages.items():
         if label != retrieval.chunks[i].citation:

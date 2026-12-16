@@ -414,21 +414,26 @@ def _to_chunk_record(result: SearchResult) -> ChunkRecord:
     )
 
 
-def _chunks_to_documents(
-    chunks: list[Any],
+def _chunk_upload(
+    parsed: ParsedDocument,
     *,
+    settings: StructuredChunkSettings,
+    token_counter: TokenCounter,
     workspace_id: str,
     document_id: str,
     doc_id: str,
     kb_relpath: str,
     content_hash_value: str,
 ) -> list[Document]:
-    """Map RetrievalChunks to embeddable Documents.
+    """Chunk using the workspace-scoped storage identity, keeping the parser's display titles.
 
     The identity-prefixed ``embedding_text`` is embedded and stored as the index text (so
     lexical/exact matching see the entity), while the clean ``display_text`` and the
     page/section/parent identity ride in metadata for citations and inspection.
     """
+    chunks = chunk_parsed_document(
+        dataclasses.replace(parsed, document_id=doc_id), settings=settings, token_counter=token_counter
+    )
     if not chunks:
         raise HTTPException(status_code=422, detail={"code": "no_extractable_text", "retryable": False})
     docs: list[Document] = []
@@ -1994,8 +1999,10 @@ def index_endpoint(payload: IndexRequest, authorization: str | None = Header(def
         raise HTTPException(status_code=422, detail=f"parse_failed: {type(exc).__name__}: {exc}") from exc
     if parsed.element_count > MAX_ELEMENTS:
         raise HTTPException(status_code=413, detail=f"document has {parsed.element_count} elements; max {MAX_ELEMENTS}")
-    chunks = _chunks_to_documents(
-        chunk_parsed_document(parsed, settings=structured_chunk_settings, token_counter=token_counter),
+    chunks = _chunk_upload(
+        parsed,
+        settings=structured_chunk_settings,
+        token_counter=token_counter,
         workspace_id=payload.workspace_id,
         document_id=payload.document_id,
         doc_id=doc_id,
@@ -2108,18 +2115,18 @@ def index_file_endpoint(
     t1 = time.perf_counter()
     embedder = _embedder_or_503(embed_settings)
     token_counter = make_token_counter(embed_settings)  # the same cached embedder's tokenizer
-    chunks = chunk_parsed_document(parsed, settings=structured_chunk_settings, token_counter=token_counter)
-    timings["chunk_ms"] = int((time.perf_counter() - t1) * 1000)
-
     ch_hash = content_hash("\n\n".join(p.text for p in parsed.pages))
-    docs = _chunks_to_documents(
-        chunks,
+    docs = _chunk_upload(
+        parsed,
+        settings=structured_chunk_settings,
+        token_counter=token_counter,
         workspace_id=workspace_id,
         document_id=document_id,
         doc_id=doc_id,
         kb_relpath=kb_relpath,
         content_hash_value=ch_hash,
     )
+    timings["chunk_ms"] = int((time.perf_counter() - t1) * 1000)
 
     t2 = time.perf_counter()
     items: list[EmbeddedChunk] = _embed_or_503(docs, embed_settings=embed_settings, embedder=embedder)
@@ -2252,6 +2259,8 @@ def _publish_document(
             index_schema_version=idx.state.version,
         )
         _require_matching_build(previous_receipt, signature, bool(len(idx) or idx.state.docs))
+        if any(row.metadata.get("doc_id") != doc_id for row in idx.get_chunks(it.chunk_id for it in items)):
+            raise HTTPException(status_code=409, detail="chunk_owner_mismatch_reindex_required")
 
         parser_pipeline: dict[str, object] = {"name": parsed.parser_name, "version": parsed.parser_version}
         if ingest_mode == "file":
@@ -2304,7 +2313,16 @@ def document_chunks_endpoint(
             backend = _current_backend()
             entry = backend.state.docs.get(doc_id) or {}
             chunk_ids = [str(c) for c in (entry.get("chunk_ids") or [])]
-            stored = backend.get_chunks(chunk_ids)
+
+            # A stale state entry is an ordering hint, never proof of ownership.
+            def owned(md: dict[str, object]) -> bool:
+                return (
+                    md.get("doc_id") == doc_id
+                    and md.get("workspace_id") == workspace_id
+                    and md.get("document_id") == document_id
+                )
+
+            stored = [row for row in backend.get_chunks(chunk_ids) if owned(row.metadata)]
             # Authoritative on enumerable backends (like delete): chunks tagged with this
             # document that the bookkeeping lost (crash between save and commit) are listed
             # too, in ordinal order, so the inspection view agrees with retrieval.
@@ -2312,7 +2330,7 @@ def document_chunks_endpoint(
             stray = [
                 SearchResult(chunk_id=cid, score=0.0, text=text, metadata=md)
                 for cid, text, md in backend.iter_chunks()
-                if cid not in known and str((md or {}).get("doc_id")) == doc_id
+                if cid not in known and owned(md)
             ]
             stray.sort(key=lambda sr: (_as_int((sr.metadata or {}).get("ordinal")), sr.chunk_id))
             stored = stored + stray

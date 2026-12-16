@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- HTTP uploads now use workspace-scoped chunk IDs. [Rebuild v6 and older indexes](docs/index-signature.md)
+  with deletion records preserved and refresh stored chunk references.
+- Demo evaluation matches exact source paths, reports unscored rates as null and counts
+  citations on answerable cases. Optional `expected_evidence` tracks every required quote.
+
 ## 0.3.0 — 2026-09-25 (ControlRoom qualification candidate; no GitHub release yet)
 
 Audit record: `docs/reviews/controlroom-qualification-2026-09-25.md`. Indexes shaped by earlier

@@ -496,6 +496,78 @@ def test_retrieve_rejects_empty_scope_values_instead_of_widening(client: TestCli
     assert client.post("/api/retrieve", json={"question": "vault", "document_ids": ["secret"]}).status_code == 422
 
 
+def test_unscoped_v6_chunk_ids_require_a_rebuild(client, monkeypatch):
+    with monkeypatch.context() as legacy:
+        legacy.setattr("slimx_rag.index.signature.INDEX_SHAPING_VERSION", "index-shaping-v6")
+        assert _index(client, "w", "a", "quokka").status_code == 200
+    server._reset_index_cache()
+    ready = client.get("/ready")
+    assert ready.status_code == 503 and ready.json()["reason"] == "index_signature_mismatch"
+    assert client.post("/api/retrieve", json=_QUERY).status_code == 409
+    assert _index(client, "w", "a", "new").status_code == 409
+
+
+@pytest.mark.parametrize("upload", [False, True])
+def test_identical_document_names_and_content_are_independent_across_workspaces(client, upload):
+    def write(ws, text):
+        if upload:
+            return client.post(
+                "/api/index/file", data={"workspace_id": ws, "document_id": "guide"},
+                files={"file": ("guide.md", text.encode(), "text/markdown")},
+            )
+        return _index(client, ws, "guide", text)
+
+    def listing(ws):
+        res = client.get("/api/documents/guide/chunks", params={"workspace_id": ws})
+        assert res.status_code == 200
+        return res.json()["chunks"]
+
+    for ws in ("alpha", "beta"):
+        assert write(ws, "The desk opens at ten.").status_code == 200
+    server._reset_index_cache()
+    a, b = listing("alpha"), listing("beta")
+    assert len(a) == len(b) == 1
+    assert a[0]["chunk_id"] != b[0]["chunk_id"] and a[0]["parent_id"] != b[0]["parent_id"]
+    for ws in ("alpha", "beta"):
+        assert _retrieve(client, "desk", workspace_id=ws, document_ids=["guide"]) == [(ws, "guide")]
+    assert write("alpha", "The desk opens at eleven.").status_code == 200
+    assert listing("beta") == b
+    assert client.delete("/api/documents/guide", params={"workspace_id": "beta"}).status_code == 200
+    assert write("beta", "Late retry").status_code == 409
+    server._reset_index_cache()
+    assert not listing("beta") and "eleven" in listing("alpha")[0]["text"]
+
+
+def test_publish_refuses_an_existing_foreign_chunk_id(client, tmp_path):
+    assert _index(client, "alpha", "guide", "desk hours").status_code == 200
+    index = tmp_path / "out" / "index.jsonl"
+    row = json.loads(index.read_text())
+    row["metadata"].update(workspace_id="beta", doc_id=server.path_id("beta/guide"))
+    index.write_text(json.dumps(row) + "\n")
+    server._reset_index_cache()
+    retry = _index(client, "alpha", "guide", "desk hours")
+    assert retry.status_code == 409 and retry.json()["detail"] == "chunk_owner_mismatch_reindex_required"
+    server._reset_index_cache()
+    assert _retrieve(client, "hours", workspace_id="beta") == [("beta", "guide")]
+
+
+def test_stale_chunk_reference_cannot_list_or_delete_another_owners_passage(client, tmp_path):
+    for ws in ("alpha", "beta"):
+        assert _index(client, ws, "guide", ws + " private notes").status_code == 200
+    state = tmp_path / "out" / "index_state.json"
+    data = json.loads(state.read_text())
+    docs = data["docs"]
+    docs[server.path_id("alpha/guide")]["chunk_ids"] = docs[server.path_id("beta/guide")]["chunk_ids"]
+    state.write_text(json.dumps(data))
+    server._reset_index_cache()
+    res = client.get("/api/documents/guide/chunks", params={"workspace_id": "alpha"})
+    assert [t["text"] for t in res.json()["chunks"]] == ["alpha private notes"]
+    res = client.delete("/api/documents/guide", params={"workspace_id": "alpha"})
+    assert res.json()["deleted_chunks"] == 1 and res.json()["swept_chunks"] == 1
+    server._reset_index_cache()
+    assert _retrieve(client, "notes", workspace_id="beta") == [("beta", "guide")]
+
+
 def test_require_workspace_scope_mode_fails_closed(client: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:
     _index(client, "tenantA", "secret", "Tenant A secret vault code 4411.")
     monkeypatch.setenv("RAG_REQUIRE_WORKSPACE_SCOPE", "1")
