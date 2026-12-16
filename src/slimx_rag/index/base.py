@@ -200,11 +200,10 @@ class IndexBackend(ABC):
     def delete_doc(self, doc_id: str) -> int:
         """Delete one document's currently-indexed chunks; returns the number deleted.
 
-        Authoritative on backends that can enumerate their corpus: the bookkept chunk ids from
-        ``IndexState`` are unioned with every stored chunk whose metadata ``doc_id`` matches, so a
-        lost or lagging state commit (crash between ``save`` and ``commit_doc_state``) can never
-        leave a document's chunks behind. Backends that cannot enumerate fall back to the
-        bookkept ids only. See :meth:`delete_doc_detailed` for the split.
+        On enumerable backends, stored ownership takes precedence over ``IndexState``.
+        Skip references to foreign or unidentified chunks and sweep owned rows missing from state
+        after a crash between ``save`` and ``commit_doc_state``. Other backends fall back
+        to the recorded IDs. See :meth:`delete_doc_detailed` for the split.
         """
         bookkept, swept = self.delete_doc_detailed(doc_id)
         return bookkept + swept
@@ -212,14 +211,16 @@ class IndexBackend(ABC):
     def delete_doc_detailed(self, doc_id: str) -> tuple[int, int]:
         """Delete one document's chunks; return ``(deleted_by_bookkeeping, deleted_by_sweep)``."""
         old = self.state.docs.get(doc_id) or {}
-        bookkept_ids = [str(cid) for cid in (old.get("chunk_ids", []) or [])]
-        bookkept = self.delete(bookkept_ids)
-        known = set(bookkept_ids)
-        stray = [
-            cid
-            for cid, _text, metadata in self.iter_chunks()
-            if cid not in known and str((metadata or {}).get("doc_id")) == str(doc_id)
-        ]
+        known = {str(cid) for cid in (old.get("chunk_ids", []) or [])}
+        stray = []
+        # Inspect owners before deleting. Legacy state can point at another document's row.
+        for cid, _text, metadata in self.iter_chunks():
+            owner = metadata.get("doc_id") or metadata.get("parent_doc_id")
+            if owner != doc_id:
+                known.discard(cid)
+            elif cid not in known:
+                stray.append(cid)
+        bookkept = self.delete(known)
         swept = self.delete(stray) if stray else 0
         return bookkept, swept
 

@@ -140,8 +140,11 @@ Successful indexing responses also include `document_pipeline`:
   paragraphs and referenced footnotes in `reader_text` unless they exceed `RAG_MAX_TEXT_CHARS` or 4 MiB UTF-8.
 
 The receipt identifies which chunk fingerprint applies to that document. `index_shaping_version`
-is `index-shaping-v6`. Rebuild older indexes with the same model and deletion records to preserve
-repeated PDF evidence and bound long prefixes and uninterrupted strings. Posted text is parsed and chunked by the structured pipeline
+is `index-shaping-v7`. HTTP text and file uploads now derive parent and chunk IDs from the
+workspace-scoped document hash. Earlier builds could overwrite identical passages when two
+workspaces reused a document ID. Rebuild from authorized sources on a fresh volume, preserve
+the deletion ledger and refresh stored chunk references before switching. Copying an old
+index or changing its receipt cannot recover displaced passages. Posted text is parsed and chunked by the structured pipeline
 (every chunk carries parent identity, `page_type`, `section` and `display_text` and embeds the
 identity prefix), heading-only parents emit no chunk, and a heading-less fact sheet that fits the
 budget is addressed by its fields (one unit per labelled field plus one for the remaining
