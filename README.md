@@ -484,6 +484,16 @@ that a source supports the claim. The demo evaluation credits the exact insuffic
 response only when no passages were omitted. ControlRoom generates its own answers from
 `/api/retrieve`.
 
+The [demo dataset](examples/research_demo/eval/questions.jsonl) shows both evaluation modes.
+`expected_sources` scores a hit for **any** exact path (use `workspace_id/document_id` for
+uploads). With `expected_evidence`, each `{"source": "...", "quote": "..."}` pair must match
+within one passage. All pairs must be covered, possibly across documents. Quotes are
+case-sensitive with whitespace normalized. Use specific phrases that distinguish revisions.
+The report separates retrieved, admitted to the prompt and cited evidence. These checks
+measure coverage. Factual correctness still needs review. Without explicit source targets,
+hit@k uses the evidence paths. Citation rate covers answerable questions. Metrics without
+eligible cases are `null` in JSON and `n/a` in Markdown.
+
 Use a real SlimX model for polished demos:
 
 ```bash
