@@ -197,6 +197,11 @@ Or use the demo compose (builds the image, indexes the bundled corpus, serves):
 docker compose -f docker-compose.demo.yml up --build
 ```
 
+In the standalone demo, **Find passages** retrieves evidence without calling a
+generation model. **Ask** uses the configured model. **Stop** cancels the request
+in the browser. A provider call already sent can still finish. For a protected
+service, keep credentials in the host application and enforce scope there.
+
 Set `RAG_REINDEX=1` to rebuild the index on start; the entrypoint passes `--reindex`,
 rotates the persisted instance identity, and replaces the build receipt. Custom
 `RAG_INDEX_PATH` and `RAG_STATE_PATH` values are passed verbatim to the build, including

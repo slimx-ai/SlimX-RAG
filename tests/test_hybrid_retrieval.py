@@ -74,6 +74,18 @@ def _retriever() -> HybridRetriever:
 _SETTINGS = RetrievalSettings()
 
 
+def test_plain_questions_skip_identifier_scans(monkeypatch) -> None:
+    from slimx_rag.retrieval import hybrid
+
+    def unexpected_scan(text):
+        raise AssertionError("plain questions do not require identity or passage scans")
+
+    monkeypatch.setattr(hybrid, "lexical_tokens", unexpected_scan)
+    hits, trace = _retriever().retrieve("How does latent attention work?", settings=_SETTINGS)
+    assert hits and trace["query_identifiers"] == []
+    assert all(not hit.exact_match and hit.exact_score == 0 for hit in hits)
+
+
 def test_key_detail_query_puts_k26_page_at_top() -> None:
     selected, trace = _retriever().retrieve(
         "What is the key detail for Kimi K2.6?", settings=_SETTINGS

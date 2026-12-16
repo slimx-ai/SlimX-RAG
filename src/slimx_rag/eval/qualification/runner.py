@@ -13,8 +13,8 @@ from __future__ import annotations
 import dataclasses
 import json
 import os
-import resource
 import statistics
+import sys
 import time
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -36,6 +36,17 @@ DEFAULT_HF_REVISION = "c9745ed1d9f207416be6d2e6f8de32d1f16199bf"
 TITLE_MODES = ("benchmark", "filename")
 _HEADERS = {"Authorization": f"Bearer {TOKEN}"}
 _RESTART_SAMPLE = 12
+
+
+def _peak_rss_mib() -> float | None:
+    """Peak process memory is optional on hosts without Unix resource counters."""
+    try:
+        import resource
+    except ImportError:
+        return None
+
+    peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    return round(peak / (1024**2 if sys.platform == "darwin" else 1024), 1)
 
 
 @contextmanager
@@ -284,9 +295,7 @@ def run_qualification(
         ready = client.get("/ready", headers=_HEADERS)
         report["ready"] = {"status_code": ready.status_code, "body": ready.json()}
         report["engine_version"] = (ready.json() or {}).get("engine_version")
-        report["memory"] = {
-            "max_rss_mb_after_index": round(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024, 1)
-        }
+        report["memory"] = {"max_rss_mb_after_index": _peak_rss_mib()}
 
         # --- main pass (twice: determinism) -------------------------------------------
         latencies: list[float] = []
@@ -460,9 +469,10 @@ def run_qualification(
         "n": len(latencies),
         "median": M.percentile(latencies, 0.5),
         "p95": M.percentile(latencies, 0.95),
+        "p99": M.percentile(latencies, 0.99),
         "max": round(max(latencies), 2) if latencies else None,
     }
-    report["memory"]["max_rss_mb_after_run"] = round(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024, 1)
+    report["memory"]["max_rss_mb_after_run"] = _peak_rss_mib()
     report["cases"] = all_rows
     report["failing_cases"] = [
         {
@@ -500,6 +510,10 @@ def run_qualification(
 def report_markdown(report: dict[str, Any]) -> str:
     agg = report["aggregate"]
     hard = report["hard"]
+    peak = report["memory"]["max_rss_mb_after_run"]
+    memory = "unavailable" if peak is None else f"{peak} MiB"
+    latency = report["latency_ms"]
+    tail = f", p99 {latency['p99']} ms" if "p99" in latency else ""
     lines = [
         f"# ControlRoom qualification report — provider `{report['provider']}`",
         "",
@@ -508,8 +522,8 @@ def report_markdown(report: dict[str, Any]) -> str:
         f"- corpus: {report['index']['documents']} documents, {report['index']['chunks_total']} chunks, "
         f"index {report['index']['elapsed_ms_total']} ms total (median {report['index']['elapsed_ms_median']} ms/doc, "
         f"max {report['index']['elapsed_ms_max']} ms)",
-        f"- retrieval latency: median {report['latency_ms']['median']} ms, p95 {report['latency_ms']['p95']} ms "
-        f"(n={report['latency_ms']['n']}); max RSS {report['memory']['max_rss_mb_after_run']} MB",
+        f"- Median retrieval {latency['median']} ms, p95 {latency['p95']} ms{tail} "
+        f"over {latency['n']} reads, max RSS {memory}",
         "",
         "## Aggregate (answerable cases)",
         "",

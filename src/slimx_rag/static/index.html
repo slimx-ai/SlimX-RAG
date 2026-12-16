@@ -1,65 +1,153 @@
 <!doctype html>
 <html lang="en">
-  <head>
-    <meta charset="utf-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>SlimX-RAG Research Demo</title>
-    <style>
-      body { font-family: Inter, system-ui, sans-serif; margin: 0; background: #0b1020; color: #eef2ff; }
-      main { max-width: 1120px; margin: 0 auto; padding: 36px 20px; }
-      .hero, .panel { background: rgba(255,255,255,.06); border: 1px solid rgba(255,255,255,.12); border-radius: 18px; padding: 24px; margin-bottom: 18px; }
-      h1 { margin: 0 0 8px; font-size: 34px; }
-      textarea { width: 100%; min-height: 94px; border-radius: 14px; padding: 14px; border: 1px solid #334155; background: #111827; color: #fff; font-size: 15px; }
-      button { border: 0; border-radius: 12px; padding: 12px 16px; background: #38bdf8; color: #03101d; font-weight: 700; cursor: pointer; margin-right: 8px; }
-      pre { white-space: pre-wrap; background: #020617; border-radius: 14px; padding: 14px; overflow: auto; }
-      .chunks { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 12px; }
-      .chunk { background: #111827; border: 1px solid #334155; border-radius: 14px; padding: 14px; }
-      .meta { color: #93c5fd; font-size: 12px; }
-    </style>
-  </head>
-  <body>
-    <main>
-      <section class="hero">
-        <h1>SlimX-RAG Research Assistant</h1>
-        <p>Grounded answers with explicit retrieval, citations, provider traces, and evaluation.</p>
-      </section>
-      <section class="panel">
-        <textarea id="question">What is SlimX.ai's strongest business wedge for research organizations?</textarea>
-        <p>
-          <button onclick="ask()">Ask</button>
-          <button onclick="runEval()">Run demo eval</button>
-        </p>
-      </section>
-      <section class="panel">
-        <h2>Answer</h2>
-        <pre id="answer">Ready.</pre>
-      </section>
-      <section class="panel">
-        <h2>Retrieved Context</h2>
-        <div id="chunks" class="chunks"></div>
-      </section>
-      <section class="panel">
-        <h2>Evaluation</h2>
-        <pre id="eval">Not run yet.</pre>
-      </section>
-    </main>
-    <script>
-      async function ask() {
-        const question = document.getElementById("question").value;
-        const res = await fetch("/api/ask", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({question})});
-        const data = await res.json();
-        document.getElementById("answer").textContent = data.answer + "\\n\\nTrace: " + JSON.stringify(data.model_trace, null, 2);
-        document.getElementById("chunks").innerHTML = (data.retrieval.chunks || []).map(c => `
-          <article class="chunk">
-            <div class="meta">${c.citation} · score ${Number(c.score).toFixed(4)}</div>
-            <p>${c.text.slice(0, 650)}</p>
-          </article>`).join("");
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>SlimX-RAG · Research assistant</title>
+  <style>
+    * { box-sizing: border-box }
+    body { margin: 0; color: #192f39; background: #f3f6f7; font: 16px/1.5 system-ui, sans-serif }
+    main { max-width: 760px; margin: auto; padding: clamp(16px, 5vw, 40px) 16px; overflow-wrap: anywhere }
+    header, .actions { display: flex; align-items: center; flex-wrap: wrap; gap: 10px }
+    header { color: #166658; font-weight: 700 }
+    header span { color: #52646d; font-weight: 400 }
+    h1 { font-size: clamp(26px, 5vw, 36px); letter-spacing: -.035em; margin: 24px 0 12px }
+    form, section { background: white; border: 1px solid #d5dfe2; border-radius: 14px; padding: clamp(14px, 4vw, 24px) }
+    section { margin-top: 16px }
+    h2 { font-size: 19px; margin: 0 0 8px }
+    input, textarea, button { font: inherit; border: 1px solid #aebfc6; border-radius: 8px; padding: 10px 12px }
+    input, textarea { display: block; width: 100%; color: inherit; background: #fbfcfd }
+    textarea { min-height: 100px; resize: vertical }
+    summary, button { cursor: pointer; min-height: 44px; color: #10584e; font-weight: 600 }
+    summary { padding: 10px 0 }
+    button { background: white }
+    button[type=submit] { background: #146858; border-color: #146858; color: white; min-width: 86px }
+    button:disabled { opacity: .6; cursor: default }
+    :focus-visible { outline: 3px solid #3282bd; outline-offset: 3px }
+    .actions, input { margin-top: 8px }
+    #status { color: #485e68; margin: 10px 2px 0; min-height: 24px }
+    p, pre { margin: 0; white-space: pre-wrap; font: inherit }
+    #answer { margin-bottom: 18px }
+    small { color: #52646d }
+    article { border-top: 1px solid #d5dfe2; padding: 14px 0 }
+    article strong { display: block; font-size: 15px; color: #10584e; margin-bottom: 6px }
+    [hidden] { display: none }
+  </style>
+</head>
+<body>
+  <main>
+    <header>SlimX-RAG <span>Research assistant</span></header>
+    <h1><label for="question">Ask your documents</label></h1>
+    <form>
+      <textarea id="question" placeholder="What would you like to find?" required></textarea>
+      <details>
+        <summary>Search scope and evaluation</summary>
+        <label for="scope">Workspace ID (optional)</label>
+        <input id="scope" autocomplete="off" autocapitalize="off" spellcheck="false">
+        <div class="actions"><button type="button" id="evaluate">Run demo eval</button></div>
+      </details>
+      <div class="actions">
+        <button type="submit">Ask</button>
+        <button type="button" id="find">Find passages</button>
+        <button type="button" id="stop" hidden>Stop</button>
+      </div>
+    </form>
+    <p id="status" role="status"></p>
+    <section id="results" hidden>
+      <div id="response"><h2>Answer</h2><p id="answer"></p></div>
+      <h2 id="sources"></h2>
+      <div id="chunks"></div>
+    </section>
+    <section id="report" hidden><h2>Evaluation</h2><pre id="eval"></pre></section>
+  </main>
+  <script>
+    const byId = id => document.getElementById(id);
+    const form = document.querySelector("form");
+    const statusLine = byId("status");
+    let active;
+
+    function clearResults() {
+      byId("results").hidden = byId("report").hidden = true;
+      byId("answer").textContent = byId("eval").textContent = "";
+      byId("chunks").replaceChildren();
+      statusLine.textContent = "";
+    }
+
+    function showEvidence(data) {
+      const chunks = data.retrieval?.chunks ?? data.chunks ?? [];
+      for (const chunk of chunks) {
+        const card = document.createElement("article");
+        const label = document.createElement("strong");
+        label.textContent = [chunk.answer_label, chunk.citation].filter(Boolean).join(" · ");
+        const passage = document.createElement("p");
+        passage.textContent = chunk.text;
+        const score = document.createElement("small");
+        score.textContent = "Retrieval score " + Number(chunk.score).toFixed(4);
+        card.append(label, passage, score);
+        byId("chunks").append(card);
       }
-      async function runEval() {
-        const res = await fetch("/api/eval/run", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({})});
-        const data = await res.json();
-        document.getElementById("eval").textContent = data.markdown || JSON.stringify(data, null, 2);
+      byId("sources").textContent = chunks.length ? "Retrieved passages (" + chunks.length + ")" : "No passages found";
+      byId("response").hidden = !data.answer;
+      byId("answer").textContent = data.answer || "";
+      byId("results").hidden = false;
+    }
+
+    async function run(action) {
+      if (active) return;
+      clearResults();
+      const evaluation = action === "eval/run";
+      const payload = {};
+      if (!evaluation) {
+        payload.question = byId("question").value.trim();
+        if (!payload.question) {
+          statusLine.textContent = "Enter a question.";
+          return;
+        }
       }
-    </script>
-  </body>
+      const workspace = byId("scope").value;
+      if (workspace) payload.workspace_id = workspace;
+      active = new AbortController();
+      for (const field of form.elements) field.disabled = field.id !== "stop";
+      byId("stop").hidden = false;
+      statusLine.textContent = evaluation ? "Running evaluation…" : "Looking for evidence…";
+      try {
+        const response = await fetch("/api/" + action, {
+          method: "POST", headers: {"Content-Type": "application/json"},
+          body: JSON.stringify(payload), signal: active.signal
+        });
+        if (!response.ok) {
+          const message = {
+            400: "Check the workspace ID in Search scope.",
+            401: "This service requires authentication. Use an authorized client.",
+            403: "Access denied. Use an authorized client.",
+            422: "Check your question and search scope.",
+            503: "The service is busy or unavailable. Try again shortly."
+          };
+          statusLine.textContent = message[response.status] || "Request failed. Check the service and try again.";
+          return;
+        }
+        const data = await response.json();
+        if (evaluation) {
+          byId("eval").textContent = data.markdown;
+          byId("report").hidden = false;
+        } else {
+          showEvidence(data);
+        }
+        statusLine.textContent = evaluation ? "Evaluation complete." : "Search complete.";
+      } catch {
+        statusLine.textContent = active.signal.aborted ? "Request stopped." : "Could not connect or read the response.";
+      } finally {
+        active = null;
+        byId("stop").hidden = true;
+        for (const field of form.elements) field.disabled = false;
+      }
+    }
+
+    form.onsubmit = event => { event.preventDefault(); run("ask"); };
+    form.oninput = clearResults;
+    byId("find").onclick = () => run("retrieve");
+    byId("evaluate").onclick = () => run("eval/run");
+    byId("stop").onclick = () => active?.abort();
+  </script>
+</body>
 </html>

@@ -1,12 +1,14 @@
 from __future__ import annotations
 
 import os
+import shutil
 import subprocess
 from pathlib import Path
 
 import pytest
 
 
+@pytest.mark.skipif(shutil.which("sh") is None, reason="Docker entrypoint requires a POSIX shell")
 @pytest.mark.parametrize("reindex", [None, "1; touch must-not-run"])
 def test_entrypoint_passes_exact_artifact_paths_and_safe_reindex_flag(tmp_path: Path, reindex: str | None) -> None:
     repo_root = Path(__file__).resolve().parents[1]
@@ -17,6 +19,7 @@ def test_entrypoint_passes_exact_artifact_paths_and_safe_reindex_flag(tmp_path: 
     fake_cli.write_text(
         '#!/usr/bin/env sh\nset -eu\nprintf \'%s\\n\' "$@" > "$CAPTURE_PATH"\n',
         encoding="utf-8",
+        newline="\n",
     )
     fake_cli.chmod(0o755)
     kb_dir = tmp_path / "knowledge base"
@@ -29,7 +32,7 @@ def test_entrypoint_passes_exact_artifact_paths_and_safe_reindex_flag(tmp_path: 
     hostile_device = "cuda:0; touch must-not-run"
     env = {
         **os.environ,
-        "PATH": f"{fake_bin}:{os.environ['PATH']}",
+        "PATH": f"{fake_bin}{os.pathsep}{os.environ['PATH']}",
         "CAPTURE_PATH": str(capture_path),
         "RAG_KB_DIR": str(kb_dir),
         "RAG_INDEX_PATH": str(index_path),

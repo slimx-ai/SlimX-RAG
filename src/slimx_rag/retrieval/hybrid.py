@@ -172,17 +172,15 @@ class HybridRetriever:
             rec = self.get_record(cid)
             if rec is None:
                 continue
-            identity_tokens = (
-                set(lexical_tokens(rec.source_title))
-                | set(lexical_tokens(rec.own_title))
-                | set(lexical_tokens(rec.entry))
-                | set(lexical_tokens(rec.section or ""))
-                | set(lexical_tokens(" ".join(rec.section_path)))
-            )
-            if looks_like_filename(rec.source_title):
-                identity_tokens |= filename_identity_tokens(rec.source_title)
-            exact = bool(q_ids & identity_tokens)
-            text_exact = bool(q_ids & set(lexical_tokens(rec.text)))
+            exact = text_exact = False
+            if q_ids:
+                # Identity wins over body matches. Skip tokenization once the boost is known.
+                fields = (rec.source_title, rec.own_title, rec.entry, rec.section or "", " ".join(rec.section_path))
+                exact = any(not q_ids.isdisjoint(lexical_tokens(field)) for field in fields)
+                if not exact and looks_like_filename(rec.source_title):
+                    exact = not q_ids.isdisjoint(filename_identity_tokens(rec.source_title))
+                if not exact:
+                    text_exact = not q_ids.isdisjoint(lexical_tokens(rec.text))
             exact_score = (
                 settings.exact_match_boost if exact else (0.3 * settings.exact_match_boost if text_exact else 0.0)
             )

@@ -28,6 +28,14 @@ questions, conflicting passages, single-source facts and ranking ties. ControlRo
 expresses a project as an explicit `document_ids` set, so every scope here is a
 `workspace_id` plus that set (a lagging host set keeps the deleted id on purpose).
 
+## Comparing deployments
+
+Run both title modes against the same corpus and model revision on each target.
+Check the quality gates before comparing latency. Compare median, p95 and p99
+on the same host under similar load. Peak process memory is reported in MiB
+where available and as `null` otherwise. The hash provider exercises the service
+contract without measuring semantic accuracy.
+
 ## Metrics and gate
 
 Per case: hit@1/3/5/8, reciprocal rank, nDCG@8, expected-document coverage, top-1
