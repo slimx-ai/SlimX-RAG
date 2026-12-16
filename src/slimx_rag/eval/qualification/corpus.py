@@ -228,6 +228,7 @@ def build_docx(blocks: list[tuple[str, object]]) -> bytes:
             ("word/styles.xml", _STYLES_XML),
         ):
             info = zipfile.ZipInfo(path, date_time=_FIXED_ZIP_TIME)
+            info.create_system = 3  # Keep the pinned ZIP header identical across hosts.
             info.compress_type = zipfile.ZIP_DEFLATED
             archive.writestr(info, text.encode("utf-8"))
     return buffer.getvalue()

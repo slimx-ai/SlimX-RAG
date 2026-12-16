@@ -36,7 +36,7 @@ from .types import INDEX_SCHEMA_VERSION
 
 try:  # POSIX advisory locking makes stale-file recovery race-free and crash-releasing.
     import fcntl
-except ImportError:  # pragma: no cover - Windows falls back to owner metadata + O_EXCL.
+except ImportError:  # pragma: no cover - Windows uses exclusive creation and deny-delete handles.
     fcntl = None  # type: ignore[assignment]
 
 INDEX_SIGNATURE_VERSION = "index-signature-v1"
@@ -584,6 +584,15 @@ def _unlock_descriptor(descriptor: int) -> None:
 
 
 def _recover_stale_instance_lock(lock_path: Path) -> bool:
+    if os.name == "nt":
+        # A normal Windows descriptor denies deletion until the last handle
+        # closes. Trying to unlink is atomic even if another owner just took
+        # over. Never probe a Windows PID with os.kill(pid, 0).
+        try:
+            lock_path.unlink(missing_ok=True)
+        except PermissionError:
+            return False
+        return True
     try:
         stat = lock_path.stat()
     except FileNotFoundError:
@@ -642,13 +651,23 @@ def _acquire_instance_lock(path: Path, *, sync_owner: bool) -> tuple[Path, str, 
     path.parent.mkdir(parents=True, exist_ok=True)
     lock_path = _instance_lock_path(path)
     token = secrets.token_hex(16)
-    for _attempt in range(500):
+    attempts = 500
+    for attempt in range(attempts):
         try:
             descriptor = os.open(lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
         except FileExistsError:
             _recover_stale_instance_lock(lock_path)
             time.sleep(0.01)
             continue
+        except PermissionError:
+            # A delete-pending Windows name can disappear before a stat.
+            if os.name != "nt" or attempt + 1 == attempts:
+                raise
+            time.sleep(0.01)
+            continue
+        if os.name == "nt":
+            # Keep the handle open for the entire lease, including initialization.
+            return lock_path, token, descriptor
         try:
             # Establish the crash-releasing advisory lock immediately after O_EXCL, before
             # constructing/writing owner metadata, to minimize an unowned-init window.
@@ -675,6 +694,10 @@ def _acquire_instance_lock(path: Path, *, sync_owner: bool) -> tuple[Path, str, 
 
 
 def _release_instance_lock(lock_path: Path, token: str, descriptor: int) -> None:
+    if os.name == "nt":
+        os.close(descriptor)
+        _recover_stale_instance_lock(lock_path)
+        return
     try:
         owner = _read_lock_owner(lock_path)
         if owner is not None and owner.get("token") == token:

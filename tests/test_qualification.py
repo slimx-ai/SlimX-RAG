@@ -55,6 +55,18 @@ def hash_report(tmp_path_factory: pytest.TempPathFactory) -> dict:
     return run_qualification(provider="hash", out_dir=tmp_path_factory.mktemp("qualification"))
 
 
+def test_qualification_without_unix_memory_stats(monkeypatch, hash_report) -> None:
+    import sys
+
+    from slimx_rag.eval.qualification import runner
+
+    monkeypatch.setitem(sys.modules, "resource", None)
+    measured = runner._peak_rss_mib()
+    assert measured is None
+    result = {**hash_report, "memory": {"max_rss_mb_after_run": measured}}
+    assert "max RSS unavailable" in runner.report_markdown(result)
+
+
 def test_hash_run_holds_every_hard_invariant(hash_report: dict) -> None:
     hard = hash_report["hard"]
     assert hash_report["auth_rejects_missing_token"] is True

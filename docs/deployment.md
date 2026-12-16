@@ -47,6 +47,11 @@ retrieval, 0.5 s first retrieval after a write).
 
 ## Sharing a CPU worker
 
+Keep each local index on a fixed local volume with one operating system managing
+all access. Windows uses open handles to prevent lock deletion. POSIX uses advisory
+locks. Do not share a live index between Windows and WSL or over a network mount.
+For remote clients, run the engine beside its storage and use the service API.
+
 Use one service worker per loaded model and probe `/ready` before sending traffic.
 Each worker admits up to 32 retrievals, two indexing requests (text and file combined)
 and one answer or evaluation at a time. Authentication and admission precede body

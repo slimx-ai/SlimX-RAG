@@ -737,7 +737,9 @@ def test_embedding_preflight_failure_preserves_corpus_identity_and_receipt(
         raise RuntimeError("model unavailable")
 
     monkeypatch.setattr(appmod, "get_cached_embedder", fail_preflight)
-    response = ingest_client.post("/api/admin/embedding", json={"provider": "hf", "hf_model": "missing/model"})
+    response = ingest_client.post(
+        "/api/admin/embedding", json={"provider": "hf", "hf_model": "missing/model", "hf_revision": "a" * 40}
+    )
 
     assert response.status_code == 422
     assert response.json()["detail"] == "embedder_preflight_failed: RuntimeError"
