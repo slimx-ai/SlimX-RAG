@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import json
-import math
 from collections.abc import Collection, Iterable
 from pathlib import Path
 
@@ -18,11 +17,11 @@ from .publication import LocalPublication, retired_ids
 from .types import IndexState, SearchResult
 
 
-def _norm(vec: list[float]) -> float:
-    s = 0.0
-    for x in vec:
-        s += float(x) * float(x)
-    return math.sqrt(s)
+def _vector(values: list[float]) -> np.ndarray:
+    vector = np.array(values, dtype=np.float64)
+    if vector.ndim != 1 or not np.isfinite(vector).all():
+        raise ValueError("Expected a one-dimensional vector of finite numbers")
+    return vector
 
 
 class LocalJsonlIndexBackend(IndexBackend):
@@ -45,7 +44,7 @@ class LocalJsonlIndexBackend(IndexBackend):
         state_path: Path | None = None,
     ):
         super().__init__(index_path, settings=settings, state_path=state_path)
-        self._items: dict[str, tuple[list[float], float, str, dict[str, object]]] = {}
+        self._items: dict[str, tuple[np.ndarray, str, dict[str, object]]] = {}
         # Lazily-built query cache: a stacked vector matrix + row norms, parallel to _cids.
         # Rebuilt on demand whenever _items changes (load/upsert/delete set _dirty).
         self._matrix: np.ndarray | None = None
@@ -91,7 +90,7 @@ class LocalJsonlIndexBackend(IndexBackend):
                     continue
                 rec = json.loads(line)
                 cid = str(rec.get("chunk_id") or "")
-                vec = [float(x) for x in (rec.get("vector") or [])]
+                vec = _vector(rec.get("vector") or [])
                 txt = str(rec.get("text") or "")
                 md = dict(rec.get("metadata") or {})
                 if retired:
@@ -109,8 +108,7 @@ class LocalJsonlIndexBackend(IndexBackend):
                 elif len(vec) != self._dim:
                     raise RuntimeError("Index contains mixed vector dimensions")
 
-                n = _norm(vec)
-                self._items[cid] = (vec, n, txt, md)
+                self._items[cid] = (vec, txt, md)
 
     def save(self) -> None:
         # deterministic order for reproducible builds
@@ -118,8 +116,8 @@ class LocalJsonlIndexBackend(IndexBackend):
         _atomic_write_lines(
             self.index_path,
             (
-                to_json({"chunk_id": cid, "vector": vec, "text": txt, "metadata": md}).decode("utf-8") + "\n"
-                for cid, (vec, _n, txt, md) in items_sorted
+                to_json({"chunk_id": cid, "vector": vec.tolist(), "text": txt, "metadata": md}).decode("utf-8") + "\n"
+                for cid, (vec, txt, md) in items_sorted
             ),
         )
         self._save_state_if_enabled()
@@ -136,23 +134,26 @@ class LocalJsonlIndexBackend(IndexBackend):
         return deleted
 
     def upsert(self, items: Iterable[EmbeddedChunk], *, skip_existing: bool = True) -> int:
+        # Validate the batch before changing the live library view, even when
+        # there is no HTTP publication to roll back a malformed vector.
+        staged: dict[str, tuple[np.ndarray, str, dict[str, object]]] = {}
+        dim = self._dim
         written = 0
         for it in items:
             cid = it.chunk_id
-            if skip_existing and cid in self._items:
+            if skip_existing and (cid in self._items or cid in staged):
                 continue
-
-            vec = [float(x) for x in it.vector]
-            if self._dim is None:
-                self._dim = len(vec)
-            elif len(vec) != self._dim:
-                raise RuntimeError(f"Vector dim mismatch: index dim {self._dim} vs item dim {len(vec)}")
-
-            md = self._apply_metadata_whitelist(dict(it.metadata))
-            n = _norm(vec)
-            self._items[cid] = (vec, n, it.text, md)
-            self._dirty = True
+            vec = _vector(it.vector)
+            if dim is None:
+                dim = len(vec)
+            elif len(vec) != dim:
+                raise RuntimeError(f"Vector dim mismatch: index dim {dim} vs item dim {len(vec)}")
+            staged[cid] = (vec, it.text, self._apply_metadata_whitelist(dict(it.metadata)))
             written += 1
+        if staged:
+            self._items.update(staged)
+            self._dim = dim
+            self._dirty = True
         return written
 
     def get_chunks(self, chunk_ids: Iterable[str]) -> list[SearchResult]:
@@ -164,12 +165,12 @@ class LocalJsonlIndexBackend(IndexBackend):
             item = self._items.get(cid)
             if item is None:
                 continue
-            _vec, _norm, txt, md = item
+            _vec, txt, md = item
             results.append(SearchResult(chunk_id=cid, score=0.0, text=txt, metadata=md))
         return results
 
     def iter_chunks(self) -> Iterable[tuple[str, str, dict[str, object]]]:
-        for cid, (_vec, _norm, txt, md) in self._items.items():
+        for cid, (_vec, txt, md) in self._items.items():
             yield cid, txt, md
 
     def _check_query(self, query_vector: list[float]) -> None:
@@ -227,8 +228,8 @@ class LocalJsonlIndexBackend(IndexBackend):
             SearchResult(
                 chunk_id=ids[i],
                 score=float(scores[i]),
-                text=self._items[ids[i]][2],
-                metadata=self._items[ids[i]][3],
+                text=self._items[ids[i]][1],
+                metadata=self._items[ids[i]][2],
             )
             for i in order.tolist()
         ]

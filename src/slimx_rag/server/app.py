@@ -358,7 +358,7 @@ def _current_lexical(backend: IndexBackend) -> Bm25Index | None:
     with _index_lock:
         token = _cache_key()
         if _lexical is None or _lexical_token != token:
-            _lexical = Bm25Index().build((cid, text) for cid, text, _md in backend.iter_chunks())
+            _lexical = (_lexical or Bm25Index()).build((cid, text) for cid, text, _md in backend.iter_chunks())
             _lexical_token = token
         return _lexical
 
@@ -1731,14 +1731,7 @@ def _hybrid_retrieve_response(payload: QuestionRequest, embed_settings: EmbedSet
         eligible = None
         if scope_ws or scope_docs:
             eligible = {cid: text for cid, text, md in backend.iter_chunks() if in_scope(md, scope_ws, scope_docs)}
-        lexical = None
-        if settings.enable_lexical:
-            # Small scopes are cheaper to tokenize directly than rebuilding the
-            # a large sidecar after publication. Reuse it for small indexes or broad scopes.
-            if eligible is not None and len(eligible) <= 1024 < len(backend):
-                lexical = Bm25Index().build(eligible.items())
-            else:
-                lexical = _current_lexical(backend)
+        lexical = _current_lexical(backend) if settings.enable_lexical else None
 
         def dense_search(_q: str, k: int) -> list[tuple[str, float]]:
             if eligible is not None:
