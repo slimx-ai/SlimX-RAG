@@ -47,12 +47,22 @@ retrieval, 0.5 s first retrieval after a write).
 
 ## Sharing a CPU worker
 
-Use one service worker per loaded model. Probe `/ready` before admitting requests. A cold
-cache miss serializes model construction. Local indexing releases the encoder after the
-first chunk and then every two chunks. Queries and writes take alternating turns when
-both are queued. Each lane holds up to 32 waiters for up to 60 seconds per turn. A full
-or expired queue returns a retryable 503. The document is published only after every batch
-succeeds.
+Use one service worker per loaded model and probe `/ready` before sending traffic.
+Each worker admits up to 32 retrievals, two indexing requests (text and file combined)
+and one answer or evaluation at a time. Authentication and admission precede body
+parsing. A busy lane returns a retryable 503 with `retrieval_busy`, `indexing_busy`
+or `generation_busy`. Apply upload size and time limits at the ingress.
+
+Cold encoder loads are serialized. Local indexing yields after the first chunk and every
+two chunks thereafter. Waiting queries and writes alternate. Each encoder lane allows
+32 waiters and 60 seconds per turn. Overflow or expiry returns a retryable 503.
+The local index reuses term counts only for unchanged chunks. It recomputes membership
+and BM25 statistics for each request.
+
+A client disconnect can stop queued work, subsequent embedding batches, lexical scanning
+and pending generation. Publication that has begun runs to completion or recovery.
+Check the document after a lost reply. A disconnect cannot recall a provider call already
+sent, and this worker's limits do not govern a host that generates its own answers.
 
 For a bounded HF encoder, retrieval reports `query_tokens`, `query_tokens_used`,
 `query_token_limit` and `query_truncated` in `embed`. An oversized dense query keeps

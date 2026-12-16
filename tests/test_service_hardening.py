@@ -937,3 +937,80 @@ def test_waiting_query_runs_before_large_write_finishes(client, monkeypatch):
         assert read_back.result(timeout=10).status_code == 200
     assert calls[:2] == [1, "query"]
     assert len(calls) > 2
+
+
+def test_admission_checks_auth_before_parsing_the_body(client, monkeypatch):
+    monkeypatch.setenv("RAG_AUTH_TOKEN", "test-token")
+    headers = {"content-type": "application/json"}
+    for path in ("/api/index", "/api/retrieve", "/api/ask"):
+        assert client.post(path, content=b"{", headers=headers).status_code == 401
+
+
+def test_disconnect_during_embedding_keeps_the_previous_document(client, monkeypatch):
+    import asyncio
+
+    assert _index(client, "w", "a", "original quokka").status_code == 200
+    model = server.get_cached_embedder(server._embed_settings())
+    encode = model.embed_documents
+    started, delivered = threading.Event(), threading.Event()
+    calls = []
+
+    def disconnect(texts):
+        calls.append(len(texts))
+        started.set()
+        delivered.wait(2)  # Let the ASGI server deliver the disconnect during this batch.
+        return encode(texts)
+
+    monkeypatch.setattr(model, "embed_documents", disconnect)
+
+    async def run():
+        body = json.dumps({"workspace_id": "w", "document_id": "a", "text": "replacement " * 1300}).encode()
+        scope = {
+            "type": "http", "method": "POST", "path": "/api/index", "query_string": b"",
+            "headers": [(b"content-type", b"application/json")],
+        }
+        messages = [{"type": "http.request", "body": body}]
+
+        async def receive():
+            if messages:
+                return messages.pop()
+            assert await asyncio.to_thread(started.wait, 2)
+            asyncio.get_running_loop().call_soon(delivered.set)
+            return {"type": "http.disconnect"}
+
+        async def send(message):
+            pass
+
+        await server.app(scope, receive, send)
+
+    asyncio.run(run())
+    assert calls == [1]
+    assert _texts(client) == ["original quokka"]
+    assert _index(client, "w", "a", "success").status_code == 200
+
+
+def test_generation_admission_reserves_capacity_for_reads(client, monkeypatch):
+    assert _index(client, "w", "a", "quokka").status_code == 200
+    monkeypatch.setenv("SLIMX_LLM_MODEL", "fake:grounded")
+    started, release = threading.Event(), threading.Event()
+    original = server.answer
+
+    def wait(*args, **kwargs):
+        if not started.is_set():
+            started.set()
+            assert release.wait(5)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(server, "answer", wait)
+    with ThreadPoolExecutor(1) as pool:
+        first = pool.submit(client.post, "/api/ask", json=_QUERY)
+        try:
+            assert started.wait(5)
+            busy = client.post("/api/ask", content=b"{", headers={"content-type": "application/json"})
+            assert busy.status_code == 503
+            assert busy.json()["detail"] == {"code": "generation_busy", "retryable": True}
+            assert _texts(client) == ["quokka"]
+        finally:
+            release.set()
+        assert first.result().status_code == 200
+    assert client.post("/api/ask", json=_QUERY).status_code == 200
