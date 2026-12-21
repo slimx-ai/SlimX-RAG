@@ -33,7 +33,7 @@ doc = [
 answer = [
   # Exact reviewed SlimX source for this package. Only /api/ask with a real
   # model imports it. Never a moving branch.
-  "slimx @ https://github.com/slimx-ai/slimx/archive/e4b7ca30f9b528df477672cfa5911c69b722a556.tar.gz",
+  "slimx @ https://github.com/slimx-ai/slimx/archive/6da06e3478e4ffd252d985bf3ed880e425d4944a.tar.gz",
 ]
 demo = [
   "fastapi>=0.115",

@@ -20,9 +20,9 @@ CI = (ROOT / ".github/workflows/ci.yaml").read_text(encoding="utf-8")
 PYPROJECT = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
 LOCK = (ROOT / "uv.lock").read_text(encoding="utf-8")
 
-SLIMX_ARCHIVE = "https://github.com/slimx-ai/slimx/archive/e4b7ca30f9b528df477672cfa5911c69b722a556.tar.gz"
+SLIMX_ARCHIVE = "https://github.com/slimx-ai/slimx/archive/6da06e3478e4ffd252d985bf3ed880e425d4944a.tar.gz"
 # The same sdist hash ControlRoom's apps/api/uv.lock records for this archive.
-SLIMX_SDIST_SHA256 = "sha256:cfcd6c00277b764b6b39d8b0425296bbf2d95d42e0a1854d36503dfcfc2c341d"
+SLIMX_SDIST_SHA256 = "sha256:6dc1fa0b9c18c502e5dcb184f8a2d7c228161205a32f22a2278286080ce77eaf"
 DIGEST = re.compile(r"@sha256:[0-9a-f]{64}")
 
 
@@ -64,6 +64,7 @@ def test_torch_is_the_locked_cpu_wheel_and_slimx_is_the_reviewed_archive() -> No
     assert 'torch = [{ index = "pytorch-cpu" }]' in PYPROJECT
     assert '"torch==2.7.1"' in PYPROJECT and '"sentence-transformers==3.4.1"' in PYPROJECT
     (slimx,) = _locked("slimx")
+    assert _field(slimx, "version") == '"1.7.8"'
     assert _field(slimx, "source") == f'{{ url = "{SLIMX_ARCHIVE}" }}'
     assert _field(slimx, "sdist") == f'{{ hash = "{SLIMX_SDIST_SHA256}" }}'
     assert f'"slimx @ {SLIMX_ARCHIVE}"' in PYPROJECT

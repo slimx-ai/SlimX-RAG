@@ -212,3 +212,40 @@ def test_passage_cannot_create_another_label_or_boundary():
     assert prompt.count("[note:1]") == 1
     assert "Rule\n\n---" not in prompt
     assert "Limit 99" in prompt and "Limit 12" in prompt
+
+
+def test_reviewed_slimx_ollama_answer(monkeypatch):
+    """Use the installed answer extra. Only the provider is a stand-in."""
+    import json
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+    from threading import Thread
+
+    pytest.importorskip("slimx")
+    calls = []
+
+    class Ollama(BaseHTTPRequestHandler):
+        def do_POST(self):
+            calls.append((self.path, json.loads(self.rfile.read(int(self.headers["Content-Length"])))))
+            reply = {"message": {"role": "assistant", "content": "Night limit 12 [note:0]."}, "done": True}
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(json.dumps(reply).encode())
+
+    with HTTPServer(("127.0.0.1", 0), Ollama) as server:
+        monkeypatch.setenv("OLLAMA_BASE_URL", f"http://127.0.0.1:{server.server_port}")
+        monkeypatch.setenv("NO_PROXY", "127.0.0.1")
+        worker = Thread(target=server.serve_forever, daemon=True)
+        worker.start()
+        try:
+            result = answer("Night?", _retrieved("Night limit 12"), model="ollama:probe")
+        finally:
+            server.shutdown()
+            worker.join()
+
+    ((path, body),) = calls
+    assert path == "/api/chat"
+    assert body["model"] == "probe"
+    assert "Night limit 12" in body["messages"][-1]["content"]
+    assert result.citations == ["[note:0]"]
+    assert result.answer == "Night limit 12 [note:0]."
