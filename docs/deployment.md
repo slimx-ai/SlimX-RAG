@@ -24,7 +24,7 @@ input is immutable (the BuildKit frontend and GitHub Actions runners are not par
 | Base image | `python:3.12-slim@sha256:2f17fc04…` (`ARG PYTHON_IMAGE`) |
 | Installer | `ghcr.io/astral-sh/uv:0.9.18@sha256:5713fa82…` (`ARG UV_IMAGE`, copied binary) |
 | Python resolution | the committed `uv.lock`, checked against `pyproject.toml` (`uv lock --check`) and installed with `uv sync --frozen` (a build fails if the lock cannot be honoured); torch is the CPU wheel from `download.pytorch.org/whl/cpu` (`[tool.uv.sources]`), pinned by `constraint-dependencies` |
-| SlimX | the exact reviewed archive `slimx-ai/slimx@e4b7ca30…` (`answer` extra); no git in the image |
+| SlimX | 1.7.8 from the reviewed archive `slimx-ai/slimx@6da06e34…` for model-backed answers (`answer` extra); no git in the image |
 | Embedding model | `sentence-transformers/all-MiniLM-L6-v2` at commit `c9745ed1…` (`ARG RAG_HF_MODEL` / `RAG_HF_REVISION`); the build verifies the baked snapshot is that commit and the runtime sets `HF_HUB_OFFLINE=1` |
 | Identity | OCI labels `org.opencontainers.image.{source,revision,version}` and `ai.slimx.rag.embedding_{model,revision}`; `SOURCE_REVISION` is the build argument the publish workflow sets to the exact commit |
 
