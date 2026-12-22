@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Model-backed answers use SlimX 1.7.8 from the same reviewed source as ControlRoom.
+  This dependency change leaves retrieval and index shaping unchanged.
+
 - HTTP uploads now use workspace-scoped chunk IDs. [Rebuild v6 and older indexes](docs/index-signature.md)
   with deletion records preserved and refresh stored chunk references.
 - Demo evaluation matches exact source paths, reports unscored rates as null and counts
