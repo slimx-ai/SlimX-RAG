@@ -484,6 +484,14 @@ that a source supports the claim. The demo evaluation credits the exact insuffic
 response only when no passages were omitted. ControlRoom generates its own answers from
 `/api/retrieve`.
 
+For questions that name two multiword document titles, `POST /api/retrieve` accepts
+the experimental `compare_named_documents: true` with `workspace_id`, explicit
+`document_ids` and `top_k: 8` on local JSONL with hash or HF embeddings. When only
+one title has two or more passages, it can run two additional scoped searches and
+replace up to two passages below rank four. See `trace.comparison` for cost and
+document order. Scores marked `metadata.score_origin = comparison` belong to the
+indicated subquery, so use the returned order for ranking. The option defaults off.
+
 The [demo dataset](examples/research_demo/eval/questions.jsonl) shows both evaluation modes.
 `expected_sources` scores a hit for **any** exact path (use `workspace_id/document_id` for
 uploads). With `expected_evidence`, each `{"source": "...", "quote": "..."}` pair must match

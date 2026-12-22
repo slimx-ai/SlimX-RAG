@@ -496,6 +496,81 @@ def test_retrieve_rejects_empty_scope_values_instead_of_widening(client: TestCli
     assert client.post("/api/retrieve", json={"question": "vault", "document_ids": ["secret"]}).status_code == 422
 
 
+def _named_pair(client, monkeypatch):
+    # Make the full query favor the hall, with the garden visible only to the coffee subquery.
+    def vectors(self, texts):
+        return [
+            ([0.0, 1.0] if "coffee" in text.lower() and "spring festival" not in text else [1.0, 0.0]) + [0.0] * 14
+            for text in texts
+        ]
+
+    monkeypatch.setenv("RAG_ENABLE_LEXICAL", "0")
+    monkeypatch.setattr(type(server.get_cached_embedder(server._embed_settings())), "embed_texts", vectors)
+    for doc, title, sections in (
+        ("hall", "North Hall", [f"Opening times and schedule for the spring festival on day {i}." for i in range(10)]),
+        ("garden", "Elm Gardens", ["Coffee costs two pounds."]),
+    ):
+        text = f"# {title}\n\n" + "\n\n".join(f"## Item {i}\n\n{body}" for i, body in enumerate(sections))
+        assert client.post(
+            "/api/index/file", data={"workspace_id": "w", "document_id": doc, "title": doc + ".md"},
+            files={"file": (doc + ".md", text.encode(), "text/markdown")},
+        ).status_code == 200
+    return {
+        "question": "What is the spring festival opening schedule for North Hall? How much is coffee at Elm Gardens?",
+        "workspace_id": "w", "document_ids": ["hall", "garden"], "top_k": 8,
+    }
+
+
+def test_named_comparison_requires_explicit_scope_and_protects_the_leading_passages(client, monkeypatch):
+    payload = _named_pair(client, monkeypatch)
+    initial = client.post("/api/retrieve", json=payload).json()
+    assert "comparison" not in initial["trace"]
+    assert all(c["metadata"]["document_id"] == "hall" for c in initial["chunks"])
+    payload["compare_named_documents"] = True
+    compared = client.post("/api/retrieve", json=payload).json()
+    assert compared["trace"]["comparison"]["extra_searches"] == 2
+    assert compared["trace"]["comparison"]["added"] == 1
+    assert compared["trace"]["comparison"]["document_ids"] == ["garden", "hall"]
+    assert compared["chunks"][:4] == initial["chunks"][:4]
+    assert len({c["chunk_id"] for c in compared["chunks"]}) == 8
+    extra = compared["chunks"][-1]
+    assert "Coffee costs" in extra["text"]
+    assert extra["metadata"]["score_origin"] == "comparison" and extra["metadata"]["subquery_index"] == 0
+    single = client.post("/api/retrieve", json={**payload, "document_ids": ["hall"]}).json()
+    assert single["trace"]["comparison"]["extra_searches"] == 0 and single["chunks"] == initial["chunks"]
+    assert client.post("/api/retrieve", json={**payload, "document_ids": None}).status_code == 400
+    assert client.post("/api/retrieve", json={**payload, "top_k": 5}).status_code == 400
+
+
+def test_named_comparison_discards_results_when_a_source_is_deleted(client, monkeypatch):
+    payload = dict(_named_pair(client, monkeypatch), compare_named_documents=True)
+    ws, doc = payload["workspace_id"], payload["document_ids"][0]
+    model = server.get_cached_embedder(server._embed_settings())
+    encode = model.embed_query
+    paused, resume = threading.Event(), threading.Event()
+
+    def pause_subquery(text):
+        if text != payload["question"]:
+            paused.set()
+            assert resume.wait(10)
+        return encode(text)
+
+    monkeypatch.setattr(model, "embed_query", pause_subquery)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        reader = pool.submit(client.post, "/api/retrieve", json=payload)
+        try:
+            assert paused.wait(10)
+            deleted = client.delete(f"/api/documents/{doc}", params={"workspace_id": ws})
+            assert deleted.status_code == 200 and deleted.json()["deleted_chunks"] > 0
+        finally:
+            resume.set()
+        response = reader.result(timeout=10)
+    assert response.status_code == 409 and "chunks" not in response.json()
+    detail = response.json()["detail"]
+    assert detail["code"] == "index_generation_changed_retry" and detail["retryable"] is True
+    assert _retrieve(client, payload["question"], workspace_id=ws, document_ids=[doc]) == []
+
+
 def test_unscoped_v6_chunk_ids_require_a_rebuild(client, monkeypatch):
     with monkeypatch.context() as legacy:
         legacy.setattr("slimx_rag.index.signature.INDEX_SHAPING_VERSION", "index-shaping-v6")
