@@ -4028,11 +4028,11 @@ wheels = [
 [[package]]
 name = "slimx"
 version = "1.7.8"
-source = { url = "https://github.com/slimx-ai/slimx/archive/6da06e3478e4ffd252d985bf3ed880e425d4944a.tar.gz" }
+source = { url = "https://github.com/slimx-ai/slimx/archive/cde08bb36bc38b444c937e0f4e089d39fbbfd424.tar.gz" }
 dependencies = [
     { name = "httpx" },
 ]
-sdist = { hash = "sha256:6dc1fa0b9c18c502e5dcb184f8a2d7c228161205a32f22a2278286080ce77eaf" }
+sdist = { hash = "sha256:e83b3534178d47c6901fae3112d707ce157e5c51cdc77fe996273e091830f674" }
 
 [package.metadata]
 requires-dist = [
@@ -4120,7 +4120,7 @@ requires-dist = [
     { name = "python-multipart", marker = "extra == 'demo'", specifier = ">=0.0.9" },
     { name = "qdrant-client", marker = "extra == 'qdrant'", specifier = ">=1.10.0" },
     { name = "sentence-transformers", marker = "extra == 'hf'", specifier = ">=3.0,<4" },
-    { name = "slimx", marker = "extra == 'answer'", url = "https://github.com/slimx-ai/slimx/archive/6da06e3478e4ffd252d985bf3ed880e425d4944a.tar.gz" },
+    { name = "slimx", marker = "extra == 'answer'", url = "https://github.com/slimx-ai/slimx/archive/cde08bb36bc38b444c937e0f4e089d39fbbfd424.tar.gz" },
     { name = "tqdm", specifier = ">=4.66" },
     { name = "uvicorn", extras = ["standard"], marker = "extra == 'demo'", specifier = ">=0.30" },
 ]

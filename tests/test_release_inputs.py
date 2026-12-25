@@ -20,9 +20,9 @@ CI = (ROOT / ".github/workflows/ci.yaml").read_text(encoding="utf-8")
 PYPROJECT = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
 LOCK = (ROOT / "uv.lock").read_text(encoding="utf-8")
 
-SLIMX_ARCHIVE = "https://github.com/slimx-ai/slimx/archive/6da06e3478e4ffd252d985bf3ed880e425d4944a.tar.gz"
+SLIMX_ARCHIVE = "https://github.com/slimx-ai/slimx/archive/cde08bb36bc38b444c937e0f4e089d39fbbfd424.tar.gz"
 # The same sdist hash ControlRoom's apps/api/uv.lock records for this archive.
-SLIMX_SDIST_SHA256 = "sha256:6dc1fa0b9c18c502e5dcb184f8a2d7c228161205a32f22a2278286080ce77eaf"
+SLIMX_SDIST_SHA256 = "sha256:e83b3534178d47c6901fae3112d707ce157e5c51cdc77fe996273e091830f674"
 DIGEST = re.compile(r"@sha256:[0-9a-f]{64}")
 
 
