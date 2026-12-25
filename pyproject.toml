@@ -27,7 +27,7 @@ hf = [
   "sentence-transformers>=3.0,<4",
 ]
 doc = [
-  "pypdf>=6.21.4",
+  "pypdf>=7.4.2",
   "python-docx>=1.1",
 ]
 answer = [
@@ -64,7 +64,7 @@ dev = [
   "httpx>=0.27",
   # Multipart parsing for the file-indexing endpoint test.
   "python-multipart>=0.0.9",
-  "pypdf>=6.21.4",
+  "pypdf>=7.4.2",
 ]
 
 [project.scripts]
@@ -84,8 +84,15 @@ build-backend = "hatchling.build"
 
 [tool.uv]
 package = true
-# The CPU release image is qualified with exactly these; the lock is resolved against them.
-constraint-dependencies = ["torch==2.7.1", "sentence-transformers==3.4.1"]
+constraint-dependencies = [
+  # The CPU release image is qualified with exactly these; the lock is resolved against them.
+  "torch==2.7.1",
+  "sentence-transformers==3.4.1",
+  # LangChain brings in langsmith. From 0.16.11 it uses meteorjson instead of orjson, which has no
+  # release without CVE-2026-120506, CVE-2026-111182, CVE-2026-111186 and CVE-2026-111189 (checked
+  # 2026-12-25). It then needs Python 3.11, so an install on Python 3.10 still gets orjson.
+  "langsmith>=0.16.11; python_full_version >= '3.11'",
+]
 
 # CPU-only torch wheels for the default (and only qualified) image. The GPU Dockerfile
 # overrides torch from the CUDA index after the locked sync; it is not part of this release.

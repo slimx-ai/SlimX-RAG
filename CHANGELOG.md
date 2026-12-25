@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Security: PDF reading needs pypdf 7.4.2 or later, which refuses a small crafted PDF before it
+  fills the memory (CVE-2026-150312). On Python 3.11 and later, langsmith now uses meteorjson,
+  so orjson and its unfixed flaws are no longer installed. Python 3.10 still gets orjson.
+  [Rebuild existing indexes](docs/index-signature.md): the pypdf version is part of their signature.
 - Model-backed answers use SlimX 1.7.8 from the same reviewed source as ControlRoom.
   This dependency change leaves retrieval and index shaping unchanged.
 
